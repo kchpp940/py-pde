@@ -262,25 +262,44 @@ class BoundaryPair(BoundaryAxisBase):
         Throws:
             ValueError if `data` cannot be interpreted as a boundary pair
         """
+        # Import here to avoid circular imports
+        from .axes import _is_normal_bc_data, _validate_normal_bc_rank
+
         # handle the simple cases
         if isinstance(data, dict):
             if "low" in data or "high" in data:
                 # separate conditions for low and high
                 data_copy = data.copy()
                 d_low = data_copy.pop("low")
+                if _is_normal_bc_data(d_low):
+                    _validate_normal_bc_rank(
+                        rank, context=f" For axis {axis} lower boundary."
+                    )
                 low = BCBase.from_data(grid, axis, upper=False, data=d_low, rank=rank)
                 d_high = data_copy.pop("high")
+                if _is_normal_bc_data(d_high):
+                    _validate_normal_bc_rank(
+                        rank, context=f" For axis {axis} upper boundary."
+                    )
                 high = BCBase.from_data(grid, axis, upper=True, data=d_high, rank=rank)
                 if data_copy:
                     msg = f"Data items {list(data_copy)} were not used."
                     raise BCDataError(msg)
             else:
                 # one condition for both sides
+                if _is_normal_bc_data(data):
+                    _validate_normal_bc_rank(
+                        rank, context=f" For axis {axis} both boundaries."
+                    )
                 low = BCBase.from_data(grid, axis, upper=False, data=data, rank=rank)
                 high = BCBase.from_data(grid, axis, upper=True, data=data, rank=rank)
 
         elif isinstance(data, (str, BCBase)):
             # a type for both boundaries
+            if _is_normal_bc_data(data):
+                _validate_normal_bc_rank(
+                    rank, context=f" For axis {axis} both boundaries."
+                )
             low = BCBase.from_data(grid, axis, upper=False, data=data, rank=rank)
             high = BCBase.from_data(grid, axis, upper=True, data=data, rank=rank)
 

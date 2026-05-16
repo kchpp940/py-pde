@@ -283,3 +283,195 @@ def test_boundaries_axis_synonyms():
         gbc({"radius+": "value", "r+": "value"})
     with pytest.raises(KeyError):
         gbc({"r-": "value", "radius-": "value"})
+
+
+def test_normal_bc_parsing_chain():
+    """Test normal BC parsing chain preserves rank, axis, upper, and normal semantics."""
+    from pde import VectorField, Tensor2Field
+
+    grid = UnitGrid([4, 4], periodic=False)
+
+    # Test normal_value with rank=1
+    bcs = grid.get_boundary_conditions({"normal_value": 5}, rank=1)
+    assert bcs.rank == 1
+    for axis in range(2):
+        axis_bc = bcs[axis]
+        assert axis_bc.rank == 1
+        assert axis_bc.axis == axis
+        # Check low boundary
+        assert axis_bc.low.rank == 1
+        assert axis_bc.low.axis == axis
+        assert axis_bc.low.upper is False
+        assert axis_bc.low.normal is True
+        # Check high boundary
+        assert axis_bc.high.rank == 1
+        assert axis_bc.high.axis == axis
+        assert axis_bc.high.upper is True
+        assert axis_bc.high.normal is True
+
+    # Test normal_value with rank=2
+    bcs2 = grid.get_boundary_conditions({"normal_value": 5}, rank=2)
+    assert bcs2.rank == 2
+    for axis in range(2):
+        axis_bc = bcs2[axis]
+        assert axis_bc.rank == 2
+        assert axis_bc.axis == axis
+        assert axis_bc.low.normal is True
+        assert axis_bc.high.normal is True
+
+    # Test string format normal_derivative
+    bcs3 = grid.get_boundary_conditions("normal_derivative", rank=1)
+    for axis in range(2):
+        assert bcs3[axis].low.normal is True
+        assert bcs3[axis].high.normal is True
+
+    # Test per-axis normal BC
+    bcs4 = grid.get_boundary_conditions(
+        {"x": "normal_value", "y": {"normal_derivative": 2}}, rank=1
+    )
+    assert bcs4[0].low.normal is True  # x-axis
+    assert bcs4[1].low.normal is True  # y-axis
+
+
+def test_normal_bc_ghost_cell_values():
+    """Test normal BC ghost cell values through full parsing chain."""
+    from pde import VectorField, Tensor2Field
+
+    grid = UnitGrid([4, 4], periodic=False)
+
+    # Test VectorField normal_value
+    vector = VectorField(grid, data=np.ones((2,) + grid.shape))
+    bcs = grid.get_boundary_conditions({"normal_value": 5}, rank=1)
+    vector.set_ghost_cells(bcs)
+    expected = 2 * 5 - 1
+    # x-axis boundaries should set component 0
+    np.testing.assert_allclose(vector._data_full[0, 0, 1:-1], expected)
+    np.testing.assert_allclose(vector._data_full[0, -1, 1:-1], expected)
+    # y-axis boundaries should set component 1
+    np.testing.assert_allclose(vector._data_full[1, 1:-1, 0], expected)
+    np.testing.assert_allclose(vector._data_full[1, 1:-1, -1], expected)
+    # Corners should be finite
+    assert np.isfinite(vector._data_full[0, 0, 0])
+    assert np.isfinite(vector._data_full[1, 0, 0])
+
+    # Test VectorField normal_derivative
+    vector2 = VectorField(grid, data=np.ones((2,) + grid.shape))
+    bcs2 = grid.get_boundary_conditions({"normal_derivative": 2}, rank=1)
+    vector2.set_ghost_cells(bcs2)
+    expected2 = 1 + 2 * 1
+    np.testing.assert_allclose(vector2._data_full[0, 0, 1:-1], expected2)
+    np.testing.assert_allclose(vector2._data_full[0, -1, 1:-1], expected2)
+    np.testing.assert_allclose(vector2._data_full[1, 1:-1, 0], expected2)
+    np.testing.assert_allclose(vector2._data_full[1, 1:-1, -1], expected2)
+
+    # Test Tensor2Field normal_value
+    tensor = Tensor2Field(grid, data=np.ones((2, 2) + grid.shape))
+    bcs3 = grid.get_boundary_conditions({"normal_value": 5}, rank=2)
+    tensor.set_ghost_cells(bcs3)
+    expected3 = 2 * 5 - 1
+    # x-axis boundaries: last index=0
+    np.testing.assert_allclose(tensor._data_full[:, 0, 0, 1:-1], expected3)
+    np.testing.assert_allclose(tensor._data_full[:, 0, -1, 1:-1], expected3)
+    # y-axis boundaries: last index=1
+    np.testing.assert_allclose(tensor._data_full[:, 1, 1:-1, 0], expected3)
+    np.testing.assert_allclose(tensor._data_full[:, 1, 1:-1, -1], expected3)
+
+
+def test_normal_bc_3d_ghost_cell_values():
+    """Test normal BC ghost cell values on 3D grid through full parsing chain."""
+    from pde import VectorField, Tensor2Field
+
+    grid = UnitGrid([3, 3, 3], periodic=False)
+
+    # Test VectorField normal_value on 3D
+    vector = VectorField(grid, data=np.ones((3,) + grid.shape))
+    bcs = grid.get_boundary_conditions({"normal_value": 5}, rank=1)
+    vector.set_ghost_cells(bcs)
+    expected = 2 * 5 - 1
+    # x-axis (axis 0) sets component 0
+    np.testing.assert_allclose(vector._data_full[0, 0, 1:-1, 1:-1], expected)
+    np.testing.assert_allclose(vector._data_full[0, -1, 1:-1, 1:-1], expected)
+    # y-axis (axis 1) sets component 1
+    np.testing.assert_allclose(vector._data_full[1, 1:-1, 0, 1:-1], expected)
+    np.testing.assert_allclose(vector._data_full[1, 1:-1, -1, 1:-1], expected)
+    # z-axis (axis 2) sets component 2
+    np.testing.assert_allclose(vector._data_full[2, 1:-1, 1:-1, 0], expected)
+    np.testing.assert_allclose(vector._data_full[2, 1:-1, 1:-1, -1], expected)
+    # Check corners
+    assert np.isfinite(vector._data_full[0, 0, 0, 0])
+    assert np.isfinite(vector._data_full[1, 0, 0, 0])
+    assert np.isfinite(vector._data_full[2, 0, 0, 0])
+
+
+def test_normal_bc_rank_validation():
+    """Test that normal BCs properly validate rank >= 1."""
+    grid = UnitGrid([4, 4], periodic=False)
+
+    # Test dict format with rank=0
+    with pytest.raises(BCDataError, match="Normal boundary conditions.*require rank >= 1"):
+        grid.get_boundary_conditions({"normal_value": 5}, rank=0)
+
+    # Test string format with rank=0
+    with pytest.raises(BCDataError, match="Normal boundary conditions.*require rank >= 1"):
+        grid.get_boundary_conditions("normal_value", rank=0)
+
+    # Test per-axis format with rank=0
+    with pytest.raises(BCDataError, match="Normal boundary conditions.*require rank >= 1"):
+        grid.get_boundary_conditions({"x": "normal_value", "y": "value"}, rank=0)
+
+    # Test normal_derivative with rank=0
+    with pytest.raises(BCDataError, match="Normal boundary conditions.*require rank >= 1"):
+        grid.get_boundary_conditions({"normal_derivative": 2}, rank=0)
+
+    # Test normal_mixed with rank=0
+    with pytest.raises(BCDataError, match="Normal boundary conditions.*require rank >= 1"):
+        grid.get_boundary_conditions({"normal_mixed": 1, "const": 3}, rank=0)
+
+    # Test normal_curvature with rank=0
+    with pytest.raises(BCDataError, match="Normal boundary conditions.*require rank >= 1"):
+        grid.get_boundary_conditions({"normal_curvature": 0}, rank=0)
+
+    # These should work (rank >= 1)
+    bcs1 = grid.get_boundary_conditions({"normal_value": 5}, rank=1)
+    assert bcs1.rank == 1
+
+    bcs2 = grid.get_boundary_conditions({"normal_value": 5}, rank=2)
+    assert bcs2.rank == 2
+
+
+def test_normal_bc_all_types():
+    """Test all normal BC types through full parsing chain."""
+    from pde import VectorField
+
+    grid = UnitGrid([4, 4], periodic=False)
+    bc_types = [
+        ("normal_value", 5, 2 * 5 - 1),
+        ("normal_derivative", 2, 1 + 2 * 1),
+        ("normal_curvature", 0, 1.0),
+    ]
+
+    for bc_name, bc_value, expected in bc_types:
+        vector = VectorField(grid, data=np.ones((2,) + grid.shape))
+        bcs = grid.get_boundary_conditions({bc_name: bc_value}, rank=1)
+        vector.set_ghost_cells(bcs)
+        # Check x-axis sets component 0
+        np.testing.assert_allclose(vector._data_full[0, 0, 1:-1], expected)
+        np.testing.assert_allclose(vector._data_full[0, -1, 1:-1], expected)
+        # Check y-axis sets component 1
+        np.testing.assert_allclose(vector._data_full[1, 1:-1, 0], expected)
+        np.testing.assert_allclose(vector._data_full[1, 1:-1, -1], expected)
+        # Check all corners are finite
+        for i in [0, -1]:
+            for j in [0, -1]:
+                assert np.isfinite(vector._data_full[0, i, j])
+                assert np.isfinite(vector._data_full[1, i, j])
+
+    # Test normal_mixed separately
+    vector = VectorField(grid, data=np.ones((2,) + grid.shape))
+    bcs = grid.get_boundary_conditions({"normal_mixed": 1, "const": 3}, rank=1)
+    vector.set_ghost_cells(bcs)
+    expected = (2 * 1 * 3 + (2 - 1 * 1) * 1) / (1 * 1 + 2)  # 7/3
+    np.testing.assert_allclose(vector._data_full[0, 0, 1:-1], expected)
+    np.testing.assert_allclose(vector._data_full[0, -1, 1:-1], expected)
+    np.testing.assert_allclose(vector._data_full[1, 1:-1, 0], expected)
+    np.testing.assert_allclose(vector._data_full[1, 1:-1, -1], expected)

@@ -720,3 +720,704 @@ def test_mpi_bc():
     assert isinstance(bc.get_mathematical_representation(), str)
     assert bc == _MPIBC(mesh, axis=0, upper=True, node_id=0)
     assert bc != _MPIBC(mesh, axis=0, upper=True, node_id=1)
+
+
+def test_normal_bcs_corner_ghost_cells():
+    """Test that corner ghost cells are properly set for normal boundary conditions."""
+    from pde import VectorField, Tensor2Field
+
+    grid = UnitGrid([4, 4], periodic=False)
+
+    # Test VectorField normal_value BC with varying data to check signs
+    data = np.zeros((2,) + grid.shape)
+    data[0] = np.arange(4 * 4).reshape(4, 4) + 1
+    data[1] = np.arange(4 * 4).reshape(4, 4) + 10
+    vector = VectorField(grid, data=data)
+    bcs = grid.get_boundary_conditions({"normal_value": 5}, rank=1)
+    vector.set_ghost_cells(bcs)
+
+    # Check x-axis boundaries (normal component = 0)
+    # Lower x: ghost = 2*5 - adjacent = 10 - [1,2,3,4] = [9,8,7,6]
+    np.testing.assert_allclose(vector._data_full[0, 0, 1:-1], [9, 8, 7, 6])
+    # Upper x: ghost = 2*5 - adjacent = 10 - [13,14,15,16] = [-3,-4,-5,-6]
+    np.testing.assert_allclose(vector._data_full[0, -1, 1:-1], [-3, -4, -5, -6])
+    # Non-normal components should remain unchanged at boundaries
+    np.testing.assert_allclose(vector._data_full[1, 0, 1:-1], 0)
+
+    # Check y-axis boundaries (normal component = 1)
+    # Lower y: ghost = 2*5 - adjacent = 10 - [10,14,18,22] = [0,-4,-8,-12]
+    np.testing.assert_allclose(vector._data_full[1, 1:-1, 0], [0, -4, -8, -12])
+    # Upper y: ghost = 2*5 - adjacent = 10 - [13,17,21,25] = [-3,-7,-11,-15]
+    np.testing.assert_allclose(vector._data_full[1, 1:-1, -1], [-3, -7, -11, -15])
+    # Non-normal components should remain unchanged at boundaries
+    np.testing.assert_allclose(vector._data_full[0, 1:-1, 0], 0)
+
+    # Verify corners are also set (finite values)
+    assert np.isfinite(vector._data_full[0, 0, 0])
+    assert np.isfinite(vector._data_full[0, 0, -1])
+    assert np.isfinite(vector._data_full[1, 0, 0])
+    assert np.isfinite(vector._data_full[1, 0, -1])
+
+    # Test VectorField normal_derivative BC with varying data
+    vector2 = VectorField(grid, data=data.copy())
+    bcs2 = grid.get_boundary_conditions({"normal_derivative": 2}, rank=1)
+    vector2.set_ghost_cells(bcs2)
+
+    # Check x-axis boundaries
+    # Lower x: ghost = adjacent + derivative*dx = [1,2,3,4] + 2 = [3,4,5,6]
+    np.testing.assert_allclose(vector2._data_full[0, 0, 1:-1], [3, 4, 5, 6])
+    # Upper x: ghost = adjacent + derivative*dx = [13,14,15,16] + 2 = [15,16,17,18]
+    np.testing.assert_allclose(vector2._data_full[0, -1, 1:-1], [15, 16, 17, 18])
+
+    # Check y-axis boundaries
+    # Lower y: ghost = adjacent + derivative*dx = [10,14,18,22] + 2 = [12,16,20,24]
+    np.testing.assert_allclose(vector2._data_full[1, 1:-1, 0], [12, 16, 20, 24])
+    # Upper y: ghost = adjacent + derivative*dx = [13,17,21,25] + 2 = [15,19,23,27]
+    np.testing.assert_allclose(vector2._data_full[1, 1:-1, -1], [15, 19, 23, 27])
+
+
+def test_normal_mixed_bc_parsing():
+    """Test that normal_mixed BC with const parameter is parsed correctly."""
+    from pde import VectorField
+
+    grid = UnitGrid([4, 4], periodic=False)
+
+    # This format used to fail before the fix
+    vector = VectorField(grid, data=np.ones((2,) + grid.shape))
+    bcs = grid.get_boundary_conditions({"normal_mixed": 1, "const": 3}, rank=1)
+    vector.set_ghost_cells(bcs)
+
+    # Check that the BC was applied
+    assert vector._data_full[0, 0, 1] > 0  # ghost cell was set
+
+
+def test_tensor2field_normal_bcs():
+    """Test normal boundary conditions on Tensor2Field."""
+    from pde import Tensor2Field
+
+    grid = UnitGrid([4, 4], periodic=False)
+
+    # Test normal_value BC on Tensor2Field
+    tensor = Tensor2Field(grid, data=np.ones((2, 2) + grid.shape))
+    bcs = grid.get_boundary_conditions({"normal_value": 5}, rank=2)
+    tensor.set_ghost_cells(bcs)
+
+    # Check that components with last index = normal axis are set
+    expected = 2 * 5 - 1
+    # x-axis boundaries (axis=0): last index=0 should be set (interior points)
+    np.testing.assert_allclose(tensor._data_full[:, 0, 0, 1:-1], expected)
+    np.testing.assert_allclose(tensor._data_full[:, 0, -1, 1:-1], expected)
+    # y-axis boundaries (axis=1): last index=1 should be set (interior points)
+    np.testing.assert_allclose(tensor._data_full[:, 1, 1:-1, 0], expected)
+    np.testing.assert_allclose(tensor._data_full[:, 1, 1:-1, -1], expected)
+    # Verify corners are also set (finite values)
+    assert np.all(np.isfinite(tensor._data_full[:, 0, 0, [0, -1]]))
+    assert np.all(np.isfinite(tensor._data_full[:, 1, [0, -1], 0]))
+
+
+def test_normal_curvature_bc():
+    """Test normal_curvature boundary condition on vector fields."""
+    from pde import VectorField
+
+    grid = UnitGrid([4, 4], periodic=False)
+
+    # Test normal_curvature BC (extrapolation)
+    vector = VectorField(grid, data=np.ones((2,) + grid.shape))
+    bcs = grid.get_boundary_conditions({"normal_curvature": 0}, rank=1)
+    vector.set_ghost_cells(bcs)
+
+    # With curvature=0 (extrapolation), ghost cells should equal adjacent cells
+    np.testing.assert_allclose(vector._data_full[0, 0, 1:-1], 1.0)
+    np.testing.assert_allclose(vector._data_full[0, -1, 1:-1], 1.0)
+
+
+def test_all_bc_types_consistent():
+    """Test that all BC types work consistently across scalar, vector, and tensor fields."""
+    from pde import ScalarField, VectorField, Tensor2Field
+
+    grid = UnitGrid([3, 3], periodic=False)
+
+    bc_types = [
+        ("value", 2, 2 * 2 - 1),  # Dirichlet
+        ("derivative", 1, 1 + 1 * 1),  # Neumann
+        ("curvature", 0, 1.0),  # Curvature (extrapolation)
+    ]
+
+    for bc_name, bc_value, expected in bc_types:
+        # Scalar field
+        scalar = ScalarField(grid, data=np.ones(grid.shape))
+        bcs_scalar = grid.get_boundary_conditions({bc_name: bc_value})
+        scalar.set_ghost_cells(bcs_scalar)
+        np.testing.assert_allclose(scalar._data_full[0, 1:-1], expected)
+        np.testing.assert_allclose(scalar._data_full[-1, 1:-1], expected)
+        np.testing.assert_allclose(scalar._data_full[1:-1, 0], expected)
+        np.testing.assert_allclose(scalar._data_full[1:-1, -1], expected)
+
+        # Vector field with normal BC
+        vector = VectorField(grid, data=np.ones((2,) + grid.shape))
+        bcs_vector = grid.get_boundary_conditions({f"normal_{bc_name}": bc_value}, rank=1)
+        vector.set_ghost_cells(bcs_vector)
+        np.testing.assert_allclose(vector._data_full[0, 0, 1:-1], expected)
+        np.testing.assert_allclose(vector._data_full[0, -1, 1:-1], expected)
+        np.testing.assert_allclose(vector._data_full[1, 1:-1, 0], expected)
+        np.testing.assert_allclose(vector._data_full[1, 1:-1, -1], expected)
+
+        # Tensor field with normal BC
+        tensor = Tensor2Field(grid, data=np.ones((2, 2) + grid.shape))
+        bcs_tensor = grid.get_boundary_conditions({f"normal_{bc_name}": bc_value}, rank=2)
+        tensor.set_ghost_cells(bcs_tensor)
+        np.testing.assert_allclose(tensor._data_full[:, 0, 0, 1:-1], expected)
+        np.testing.assert_allclose(tensor._data_full[:, 0, -1, 1:-1], expected)
+        np.testing.assert_allclose(tensor._data_full[:, 1, 1:-1, 0], expected)
+        np.testing.assert_allclose(tensor._data_full[:, 1, 1:-1, -1], expected)
+
+
+def test_normal_mixed_bc_multi_component():
+    """Test normal_mixed boundary condition with multi-component data."""
+    from pde import VectorField, Tensor2Field
+
+    grid = UnitGrid([4, 4], periodic=False)
+
+    # Test VectorField normal_mixed BC
+    vector = VectorField(grid, data=np.ones((2,) + grid.shape))
+    bcs = grid.get_boundary_conditions({"normal_mixed": 1, "const": 3}, rank=1)
+    vector.set_ghost_cells(bcs)
+
+    # Check ghost cells are set (interior points of boundary)
+    # Mixed BC formula: ghost = (2*dx*const + (2 - value*dx)*adjacent) / (value*dx + 2)
+    # For dx=1, value=1, const=3, adjacent=1: (2*3 + (2-1)*1) / (1+2) = 7/3 ≈ 2.333
+    expected = (2 * 1 * 3 + (2 - 1 * 1) * 1) / (1 * 1 + 2)
+    np.testing.assert_allclose(vector._data_full[0, 0, 1:-1], expected)
+    np.testing.assert_allclose(vector._data_full[0, -1, 1:-1], expected)
+    np.testing.assert_allclose(vector._data_full[1, 1:-1, 0], expected)
+    np.testing.assert_allclose(vector._data_full[1, 1:-1, -1], expected)
+    # Verify corners are also set (finite values)
+    assert np.isfinite(vector._data_full[0, 0, 0])
+    assert np.isfinite(vector._data_full[0, 0, -1])
+
+    # Test Tensor2Field normal_mixed BC
+    tensor = Tensor2Field(grid, data=np.ones((2, 2) + grid.shape))
+    bcs_tensor = grid.get_boundary_conditions(
+        {"normal_mixed": [1, 2], "const": [3, 4]}, rank=2
+    )
+    tensor.set_ghost_cells(bcs_tensor)
+
+    # Check x-axis boundaries: last index=0 should be set
+    # For component i=0: value=1, const=3 -> (2*3 + (2-1)*1) / (1+2) = 7/3
+    # For component i=1: value=2, const=4 -> (2*4 + (2-2)*1) / (2+2) = 8/4 = 2
+    expected_x = np.array([7 / 3, 2.0])
+    np.testing.assert_allclose(
+        tensor._data_full[0, 0, 0, 1:-1], expected_x[0]
+    )
+    np.testing.assert_allclose(
+        tensor._data_full[1, 0, 0, 1:-1], expected_x[1]
+    )
+    # Check y-axis boundaries: last index=1 should be set
+    np.testing.assert_allclose(
+        tensor._data_full[0, 1, 1:-1, 0], expected_x[0]
+    )
+    np.testing.assert_allclose(
+        tensor._data_full[1, 1, 1:-1, 0], expected_x[1]
+    )
+
+
+def test_tensor2field_normal_bc_vector_values():
+    """Test Tensor2Field normal BC with vector values for proper broadcasting."""
+    from pde import Tensor2Field
+
+    grid = UnitGrid([4, 4], periodic=False)
+
+    # Test normal_value with vector values
+    tensor = Tensor2Field(grid, data=np.ones((2, 2) + grid.shape))
+    bcs = grid.get_boundary_conditions({"normal_value": [1, 2]}, rank=2)
+    tensor.set_ghost_cells(bcs)
+
+    # x-axis boundaries: last index=0, values [1, 2] broadcast to first index
+    expected_x = 2 * np.array([1, 2]) - 1  # [1, 3]
+    for i in range(2):
+        np.testing.assert_allclose(tensor._data_full[i, 0, 0, 1:-1], expected_x[i])
+        np.testing.assert_allclose(tensor._data_full[i, 0, -1, 1:-1], expected_x[i])
+
+    # y-axis boundaries: last index=1, values [1, 2] broadcast to first index
+    expected_y = 2 * np.array([1, 2]) - 1  # [1, 3]
+    for i in range(2):
+        np.testing.assert_allclose(tensor._data_full[i, 1, 1:-1, 0], expected_y[i])
+        np.testing.assert_allclose(tensor._data_full[i, 1, 1:-1, -1], expected_y[i])
+
+    # Test normal_derivative with vector values
+    tensor2 = Tensor2Field(grid, data=np.ones((2, 2) + grid.shape))
+    bcs2 = grid.get_boundary_conditions({"normal_derivative": [1, 2]}, rank=2)
+    tensor2.set_ghost_cells(bcs2)
+
+    expected_deriv = 1 + np.array([1, 2]) * 1  # [2, 3]
+    for i in range(2):
+        np.testing.assert_allclose(tensor2._data_full[i, 0, 0, 1:-1], expected_deriv[i])
+        np.testing.assert_allclose(tensor2._data_full[i, 1, 1:-1, 0], expected_deriv[i])
+
+
+def test_all_normal_bc_types_corners():
+    """Test that all normal BC types properly set corner ghost cells with correct values."""
+    from pde import ScalarField, VectorField, Tensor2Field
+
+    grid = UnitGrid([4, 4], periodic=False)
+
+    # Test all normal BC types on VectorField with varying data
+    data = np.zeros((2,) + grid.shape)
+    data[0] = np.arange(4 * 4).reshape(4, 4) + 1
+    data[1] = np.arange(4 * 4).reshape(4, 4) + 10
+
+    bc_configs = [
+        ("normal_value", 5, 2 * 5),  # ghost = 10 - adjacent
+        ("normal_derivative", 2, 2),  # ghost = adjacent + 2
+        ("normal_curvature", 0, "extrapolate"),  # ghost = 2*adj1 - adj2
+    ]
+
+    for bc_name, bc_value, _ in bc_configs:
+        vector = VectorField(grid, data=data.copy())
+        bcs = grid.get_boundary_conditions({bc_name: bc_value}, rank=1)
+        vector.set_ghost_cells(bcs)
+
+        # All ghost cells should be finite (including corners)
+        assert np.all(np.isfinite(vector._data_full)), f"Failed for {bc_name}"
+
+        # Check specific corners have valid values
+        for comp in range(2):
+            assert np.isfinite(vector._data_full[comp, 0, 0])
+            assert np.isfinite(vector._data_full[comp, 0, -1])
+            assert np.isfinite(vector._data_full[comp, -1, 0])
+            assert np.isfinite(vector._data_full[comp, -1, -1])
+
+        # Check boundary values for x-axis (normal component = 0)
+        if bc_name == "normal_value":
+            np.testing.assert_allclose(vector._data_full[0, 0, 1:-1], [9, 8, 7, 6])
+            np.testing.assert_allclose(vector._data_full[0, -1, 1:-1], [-3, -4, -5, -6])
+        elif bc_name == "normal_derivative":
+            np.testing.assert_allclose(vector._data_full[0, 0, 1:-1], [3, 4, 5, 6])
+            np.testing.assert_allclose(vector._data_full[0, -1, 1:-1], [15, 16, 17, 18])
+        elif bc_name == "normal_curvature":
+            np.testing.assert_allclose(vector._data_full[0, 0, 1:-1], [-3, -2, -1, 0])
+
+    # Test all normal BC types on Tensor2Field
+    for bc_name, bc_value, _ in bc_configs:
+        tensor = Tensor2Field(grid, data=np.ones((2, 2) + grid.shape))
+        bcs = grid.get_boundary_conditions({bc_name: bc_value}, rank=2)
+        tensor.set_ghost_cells(bcs)
+
+        # All ghost cells should be finite (including corners)
+        assert np.all(np.isfinite(tensor._data_full)), f"Failed for {bc_name}"
+
+        # Check boundary values
+        if bc_name == "normal_value":
+            expected = 2 * 5 - 1
+            np.testing.assert_allclose(tensor._data_full[:, 0, 0, 1:-1], expected)
+            np.testing.assert_allclose(tensor._data_full[:, 1, 1:-1, 0], expected)
+        elif bc_name == "normal_derivative":
+            expected = 1 + 2 * 1
+            np.testing.assert_allclose(tensor._data_full[:, 0, 0, 1:-1], expected)
+            np.testing.assert_allclose(tensor._data_full[:, 1, 1:-1, 0], expected)
+        elif bc_name == "normal_curvature":
+            np.testing.assert_allclose(tensor._data_full[:, 0, 0, 1:-1], 1.0)
+            np.testing.assert_allclose(tensor._data_full[:, 1, 1:-1, 0], 1.0)
+
+
+def test_mixed_bc_corner_ghost_cells():
+    """Test that mixed BC properly sets corner ghost cells."""
+    from pde import ScalarField, VectorField
+
+    grid = UnitGrid([4, 4], periodic=False)
+
+    # Scalar field mixed BC
+    scalar = ScalarField(grid, data=np.ones(grid.shape))
+    bcs_scalar = grid.get_boundary_conditions({"mixed": 1, "const": 3})
+    scalar.set_ghost_cells(bcs_scalar)
+
+    # Check interior boundary points
+    expected = (2 * 1 * 3 + (2 - 1 * 1) * 1) / (1 * 1 + 2)  # 7/3
+    np.testing.assert_allclose(scalar._data_full[0, 1:-1], expected)
+    np.testing.assert_allclose(scalar._data_full[-1, 1:-1], expected)
+    np.testing.assert_allclose(scalar._data_full[1:-1, 0], expected)
+    np.testing.assert_allclose(scalar._data_full[1:-1, -1], expected)
+    # Check corners are finite
+    assert np.isfinite(scalar._data_full[0, 0])
+    assert np.isfinite(scalar._data_full[0, -1])
+    assert np.isfinite(scalar._data_full[-1, 0])
+    assert np.isfinite(scalar._data_full[-1, -1])
+
+    # Vector field normal_mixed BC
+    vector = VectorField(grid, data=np.ones((2,) + grid.shape))
+    bcs_vector = grid.get_boundary_conditions({"normal_mixed": 1, "const": 3}, rank=1)
+    vector.set_ghost_cells(bcs_vector)
+
+    # Check corners are finite for all components
+    for comp in range(2):
+        assert np.isfinite(vector._data_full[comp, 0, 0])
+        assert np.isfinite(vector._data_full[comp, 0, -1])
+        assert np.isfinite(vector._data_full[comp, -1, 0])
+        assert np.isfinite(vector._data_full[comp, -1, -1])
+
+
+def test_bc_consistency_3d():
+    """Test BC consistency on 3D grids across field types with explicit value checks."""
+    from pde import ScalarField, VectorField, Tensor2Field
+
+    grid = UnitGrid([3, 3, 3], periodic=False)
+
+    # Test ScalarField
+    scalar = ScalarField(grid, data=np.ones(grid.shape))
+    bcs_scalar = grid.get_boundary_conditions({"value": 2})
+    scalar.set_ghost_cells(bcs_scalar)
+    expected_scalar = 2 * 2 - 1
+    np.testing.assert_allclose(scalar._data_full[0, 1:-1, 1:-1], expected_scalar)
+    np.testing.assert_allclose(scalar._data_full[-1, 1:-1, 1:-1], expected_scalar)
+    np.testing.assert_allclose(scalar._data_full[1:-1, 0, 1:-1], expected_scalar)
+    np.testing.assert_allclose(scalar._data_full[1:-1, -1, 1:-1], expected_scalar)
+    np.testing.assert_allclose(scalar._data_full[1:-1, 1:-1, 0], expected_scalar)
+    np.testing.assert_allclose(scalar._data_full[1:-1, 1:-1, -1], expected_scalar)
+    assert np.isfinite(scalar._data_full[0, 0, 0])
+
+    # Test VectorField with normal BC
+    vector = VectorField(grid, data=np.ones((3,) + grid.shape))
+    bcs_vector = grid.get_boundary_conditions({"normal_value": 5}, rank=1)
+    vector.set_ghost_cells(bcs_vector)
+    expected_vector = 2 * 5 - 1
+    # Check x-axis boundaries set component 0
+    np.testing.assert_allclose(vector._data_full[0, 0, 1:-1, 1:-1], expected_vector)
+    # Check y-axis boundaries set component 1
+    np.testing.assert_allclose(vector._data_full[1, 1:-1, 0, 1:-1], expected_vector)
+    # Check z-axis boundaries set component 2
+    np.testing.assert_allclose(vector._data_full[2, 1:-1, 1:-1, 0], expected_vector)
+    assert np.isfinite(vector._data_full[0, 0, 0, 0])
+    assert np.isfinite(vector._data_full[1, 0, 0, 0])
+    assert np.isfinite(vector._data_full[2, 0, 0, 0])
+
+    # Test Tensor2Field with normal BC
+    tensor = Tensor2Field(grid, data=np.ones((3, 3) + grid.shape))
+    bcs_tensor = grid.get_boundary_conditions({"normal_value": 5}, rank=2)
+    tensor.set_ghost_cells(bcs_tensor)
+    # Check x-axis boundaries: last index=0
+    np.testing.assert_allclose(tensor._data_full[:, 0, 0, 1:-1, 1:-1], expected_vector)
+    # Check y-axis boundaries: last index=1
+    np.testing.assert_allclose(tensor._data_full[:, 1, 1:-1, 0, 1:-1], expected_vector)
+    # Check z-axis boundaries: last index=2
+    np.testing.assert_allclose(tensor._data_full[:, 2, 1:-1, 1:-1, 0], expected_vector)
+    assert np.isfinite(tensor._data_full[0, 0, 0, 0, 0])
+    assert np.isfinite(tensor._data_full[1, 1, 0, 0, 0])
+    assert np.isfinite(tensor._data_full[2, 2, 0, 0, 0])
+
+
+def test_scalar_field_all_bc_types_corners():
+    """Test that all BC types properly set corner ghost cells for ScalarField."""
+    from pde import ScalarField
+
+    grid = UnitGrid([4, 4], periodic=False)
+
+    bc_configs = [
+        ("value", 2, 2 * 2 - 1),  # Dirichlet
+        ("derivative", 1, 1 + 1 * 1),  # Neumann
+        ("curvature", 0, 1.0),  # Curvature (extrapolation)
+    ]
+
+    for bc_name, bc_value, expected in bc_configs:
+        scalar = ScalarField(grid, data=np.ones(grid.shape))
+        bcs = grid.get_boundary_conditions({bc_name: bc_value})
+        scalar.set_ghost_cells(bcs)
+
+        # Check interior boundary points
+        np.testing.assert_allclose(scalar._data_full[0, 1:-1], expected)
+        np.testing.assert_allclose(scalar._data_full[-1, 1:-1], expected)
+        np.testing.assert_allclose(scalar._data_full[1:-1, 0], expected)
+        np.testing.assert_allclose(scalar._data_full[1:-1, -1], expected)
+
+        # Check corners are finite
+        assert np.isfinite(scalar._data_full[0, 0])
+        assert np.isfinite(scalar._data_full[0, -1])
+        assert np.isfinite(scalar._data_full[-1, 0])
+        assert np.isfinite(scalar._data_full[-1, -1])
+
+
+def test_tensor2field_all_normal_bc_types():
+    """Test all normal BC types on Tensor2Field with proper value checking."""
+    from pde import Tensor2Field
+
+    grid = UnitGrid([4, 4], periodic=False)
+
+    # Test normal_value
+    tensor = Tensor2Field(grid, data=np.ones((2, 2) + grid.shape))
+    bcs = grid.get_boundary_conditions({"normal_value": 5}, rank=2)
+    tensor.set_ghost_cells(bcs)
+    expected = 2 * 5 - 1
+    np.testing.assert_allclose(tensor._data_full[:, 0, 0, 1:-1], expected)
+    np.testing.assert_allclose(tensor._data_full[:, 0, -1, 1:-1], expected)
+    np.testing.assert_allclose(tensor._data_full[:, 1, 1:-1, 0], expected)
+    np.testing.assert_allclose(tensor._data_full[:, 1, 1:-1, -1], expected)
+    # Check corners are finite
+    assert np.isfinite(tensor._data_full[0, 0, 0, 0])
+    assert np.isfinite(tensor._data_full[1, 0, 0, 0])
+
+    # Test normal_derivative
+    tensor2 = Tensor2Field(grid, data=np.ones((2, 2) + grid.shape))
+    bcs2 = grid.get_boundary_conditions({"normal_derivative": 2}, rank=2)
+    tensor2.set_ghost_cells(bcs2)
+    expected2 = 1 + 2 * 1
+    np.testing.assert_allclose(tensor2._data_full[:, 0, 0, 1:-1], expected2)
+    np.testing.assert_allclose(tensor2._data_full[:, 0, -1, 1:-1], expected2)
+    np.testing.assert_allclose(tensor2._data_full[:, 1, 1:-1, 0], expected2)
+    np.testing.assert_allclose(tensor2._data_full[:, 1, 1:-1, -1], expected2)
+
+    # Test normal_curvature
+    tensor3 = Tensor2Field(grid, data=np.ones((2, 2) + grid.shape))
+    bcs3 = grid.get_boundary_conditions({"normal_curvature": 0}, rank=2)
+    tensor3.set_ghost_cells(bcs3)
+    np.testing.assert_allclose(tensor3._data_full[:, 0, 0, 1:-1], 1.0)
+    np.testing.assert_allclose(tensor3._data_full[:, 0, -1, 1:-1], 1.0)
+    np.testing.assert_allclose(tensor3._data_full[:, 1, 1:-1, 0], 1.0)
+    np.testing.assert_allclose(tensor3._data_full[:, 1, 1:-1, -1], 1.0)
+
+    # Test normal_mixed
+    tensor4 = Tensor2Field(grid, data=np.ones((2, 2) + grid.shape))
+    bcs4 = grid.get_boundary_conditions({"normal_mixed": 1, "const": 3}, rank=2)
+    tensor4.set_ghost_cells(bcs4)
+    expected4 = (2 * 1 * 3 + (2 - 1 * 1) * 1) / (1 * 1 + 2)  # 7/3
+    np.testing.assert_allclose(tensor4._data_full[:, 0, 0, 1:-1], expected4)
+    np.testing.assert_allclose(tensor4._data_full[:, 0, -1, 1:-1], expected4)
+    np.testing.assert_allclose(tensor4._data_full[:, 1, 1:-1, 0], expected4)
+    np.testing.assert_allclose(tensor4._data_full[:, 1, 1:-1, -1], expected4)
+
+
+def test_bc_consistency_3d_all_types():
+    """Test all BC types on 3D grids with detailed value checking."""
+    from pde import ScalarField, VectorField, Tensor2Field
+
+    grid = UnitGrid([3, 3, 3], periodic=False)
+
+    # Test ScalarField with all BC types
+    bc_configs = [
+        ("value", 2, 2 * 2 - 1),
+        ("derivative", 1, 1 + 1 * 1),
+        ("curvature", 0, 1.0),
+    ]
+
+    for bc_name, bc_value, expected in bc_configs:
+        scalar = ScalarField(grid, data=np.ones(grid.shape))
+        bcs = grid.get_boundary_conditions({bc_name: bc_value})
+        scalar.set_ghost_cells(bcs)
+        np.testing.assert_allclose(scalar._data_full[0, 1:-1, 1:-1], expected)
+        np.testing.assert_allclose(scalar._data_full[-1, 1:-1, 1:-1], expected)
+        np.testing.assert_allclose(scalar._data_full[1:-1, 0, 1:-1], expected)
+        np.testing.assert_allclose(scalar._data_full[1:-1, -1, 1:-1], expected)
+        np.testing.assert_allclose(scalar._data_full[1:-1, 1:-1, 0], expected)
+        np.testing.assert_allclose(scalar._data_full[1:-1, 1:-1, -1], expected)
+        # Check corners/edges have valid values
+        assert np.isfinite(scalar._data_full[0, 0, 0])
+        assert np.isfinite(scalar._data_full[0, 0, -1])
+        assert np.isfinite(scalar._data_full[-1, -1, -1])
+
+    # Test VectorField with all normal BC types
+    for bc_name, bc_value, expected in bc_configs:
+        vector = VectorField(grid, data=np.ones((3,) + grid.shape))
+        bcs = grid.get_boundary_conditions({f"normal_{bc_name}": bc_value}, rank=1)
+        vector.set_ghost_cells(bcs)
+        # Check x-axis boundaries set component 0
+        np.testing.assert_allclose(vector._data_full[0, 0, 1:-1, 1:-1], expected)
+        # Check y-axis boundaries set component 1
+        np.testing.assert_allclose(vector._data_full[1, 1:-1, 0, 1:-1], expected)
+        # Check z-axis boundaries set component 2
+        np.testing.assert_allclose(vector._data_full[2, 1:-1, 1:-1, 0], expected)
+        # Check corners have valid values
+        assert np.isfinite(vector._data_full[0, 0, 0, 0])
+        assert np.isfinite(vector._data_full[1, 0, 0, 0])
+        assert np.isfinite(vector._data_full[2, 0, 0, 0])
+
+    # Test Tensor2Field with all normal BC types
+    for bc_name, bc_value, expected in bc_configs:
+        tensor = Tensor2Field(grid, data=np.ones((3, 3) + grid.shape))
+        bcs = grid.get_boundary_conditions({f"normal_{bc_name}": bc_value}, rank=2)
+        tensor.set_ghost_cells(bcs)
+        # Check x-axis boundaries: last index=0
+        np.testing.assert_allclose(tensor._data_full[:, 0, 0, 1:-1, 1:-1], expected)
+        # Check y-axis boundaries: last index=1
+        np.testing.assert_allclose(tensor._data_full[:, 1, 1:-1, 0, 1:-1], expected)
+        # Check z-axis boundaries: last index=2
+        np.testing.assert_allclose(tensor._data_full[:, 2, 1:-1, 1:-1, 0], expected)
+        # Check corners have valid values
+        assert np.isfinite(tensor._data_full[0, 0, 0, 0, 0])
+        assert np.isfinite(tensor._data_full[1, 1, 0, 0, 0])
+        assert np.isfinite(tensor._data_full[2, 2, 0, 0, 0])
+
+
+def test_3d_normal_mixed_bc():
+    """Test normal_mixed BC on 3D grid with VectorField and Tensor2Field with explicit values."""
+    from pde import VectorField, Tensor2Field
+
+    grid = UnitGrid([3, 3, 3], periodic=False)
+
+    # Test VectorField normal_mixed
+    vector = VectorField(grid, data=np.ones((3,) + grid.shape))
+    bcs = grid.get_boundary_conditions({"normal_mixed": 1, "const": 3}, rank=1)
+    vector.set_ghost_cells(bcs)
+    expected = (2 * 1 * 3 + (2 - 1 * 1) * 1) / (1 * 1 + 2)  # 7/3
+    np.testing.assert_allclose(vector._data_full[0, 0, 1:-1, 1:-1], expected)
+    np.testing.assert_allclose(vector._data_full[0, -1, 1:-1, 1:-1], expected)
+    np.testing.assert_allclose(vector._data_full[1, 1:-1, 0, 1:-1], expected)
+    np.testing.assert_allclose(vector._data_full[1, 1:-1, -1, 1:-1], expected)
+    np.testing.assert_allclose(vector._data_full[2, 1:-1, 1:-1, 0], expected)
+    np.testing.assert_allclose(vector._data_full[2, 1:-1, 1:-1, -1], expected)
+    # Check corners have valid values
+    assert np.isfinite(vector._data_full[0, 0, 0, 0])
+    assert np.isfinite(vector._data_full[1, 0, 0, 0])
+    assert np.isfinite(vector._data_full[2, 0, 0, 0])
+
+    # Test Tensor2Field normal_mixed
+    tensor = Tensor2Field(grid, data=np.ones((3, 3) + grid.shape))
+    bcs2 = grid.get_boundary_conditions({"normal_mixed": 1, "const": 3}, rank=2)
+    tensor.set_ghost_cells(bcs2)
+    np.testing.assert_allclose(tensor._data_full[:, 0, 0, 1:-1, 1:-1], expected)
+    np.testing.assert_allclose(tensor._data_full[:, 0, -1, 1:-1, 1:-1], expected)
+    np.testing.assert_allclose(tensor._data_full[:, 1, 1:-1, 0, 1:-1], expected)
+    np.testing.assert_allclose(tensor._data_full[:, 1, 1:-1, -1, 1:-1], expected)
+    np.testing.assert_allclose(tensor._data_full[:, 2, 1:-1, 1:-1, 0], expected)
+    np.testing.assert_allclose(tensor._data_full[:, 2, 1:-1, 1:-1, -1], expected)
+    # Check corners have valid values
+    assert np.isfinite(tensor._data_full[0, 0, 0, 0, 0])
+    assert np.isfinite(tensor._data_full[1, 1, 0, 0, 0])
+    assert np.isfinite(tensor._data_full[2, 2, 0, 0, 0])
+
+
+def test_vectorfield_normal_mixed_vector_values():
+    """Test VectorField normal_mixed BC with proper values."""
+    from pde import VectorField
+
+    grid = UnitGrid([4, 4], periodic=False)
+
+    vector = VectorField(grid, data=np.ones((2,) + grid.shape))
+    bcs = grid.get_boundary_conditions(
+        {"normal_mixed": 1, "const": 3}, rank=1
+    )
+    vector.set_ghost_cells(bcs)
+
+    expected = (2 * 1 * 3 + (2 - 1 * 1) * 1) / (1 * 1 + 2)  # 7/3
+    np.testing.assert_allclose(vector._data_full[0, 0, 1:-1], expected)
+    np.testing.assert_allclose(vector._data_full[0, -1, 1:-1], expected)
+    np.testing.assert_allclose(vector._data_full[1, 1:-1, 0], expected)
+    np.testing.assert_allclose(vector._data_full[1, 1:-1, -1], expected)
+
+    assert np.isfinite(vector._data_full[0, 0, 0])
+    assert np.isfinite(vector._data_full[0, 0, -1])
+    assert np.isfinite(vector._data_full[1, 0, 0])
+    assert np.isfinite(vector._data_full[1, 0, -1])
+
+
+def test_tensor2field_normal_mixed_vector_values():
+    """Test Tensor2Field normal_mixed BC with vector values for broadcasting."""
+    from pde import Tensor2Field
+
+    grid = UnitGrid([4, 4], periodic=False)
+
+    tensor = Tensor2Field(grid, data=np.ones((2, 2) + grid.shape))
+    bcs = grid.get_boundary_conditions(
+        {"normal_mixed": [1, 2], "const": [3, 4]}, rank=2
+    )
+    tensor.set_ghost_cells(bcs)
+
+    # Check x-axis boundaries (last index=0):
+    # For first tensor index 0: value=1, const=3 -> 7/3
+    # For first tensor index 1: value=2, const=4 -> 2
+    expected_x0 = (2 * 1 * 3 + (2 - 1 * 1) * 1) / (1 * 1 + 2)
+    expected_x1 = (2 * 1 * 4 + (2 - 2 * 1) * 1) / (2 * 1 + 2)
+    np.testing.assert_allclose(tensor._data_full[0, 0, 0, 1:-1], expected_x0)
+    np.testing.assert_allclose(tensor._data_full[1, 0, 0, 1:-1], expected_x1)
+    np.testing.assert_allclose(tensor._data_full[0, 0, -1, 1:-1], expected_x0)
+    np.testing.assert_allclose(tensor._data_full[1, 0, -1, 1:-1], expected_x1)
+
+    # Check y-axis boundaries (last index=1):
+    np.testing.assert_allclose(tensor._data_full[0, 1, 1:-1, 0], expected_x0)
+    np.testing.assert_allclose(tensor._data_full[1, 1, 1:-1, 0], expected_x1)
+    np.testing.assert_allclose(tensor._data_full[0, 1, 1:-1, -1], expected_x0)
+    np.testing.assert_allclose(tensor._data_full[1, 1, 1:-1, -1], expected_x1)
+
+    # Check corners are finite
+    assert np.isfinite(tensor._data_full[0, 0, 0, 0])
+    assert np.isfinite(tensor._data_full[1, 0, 0, 0])
+    assert np.isfinite(tensor._data_full[0, 1, 0, 0])
+    assert np.isfinite(tensor._data_full[1, 1, 0, 0])
+
+
+def test_no_garbage_data_in_ghost_cells():
+    """Test that no garbage data (uninitialized values) exists in ghost cells with explicit value checks."""
+    from pde import ScalarField, VectorField, Tensor2Field
+
+    grid = UnitGrid([4, 4], periodic=False)
+
+    bc_configs = [
+        ("value", 2, None, 2 * 2 - 1),
+        ("derivative", 1, None, 1 + 1 * 1),
+        ("mixed", 1, 3, (2 * 1 * 3 + (2 - 1 * 1) * 1) / (1 * 1 + 2)),
+        ("curvature", 0, None, 1.0),
+    ]
+
+    for bc_name, bc_value, bc_const, expected in bc_configs:
+        # ScalarField
+        if bc_name == "mixed":
+            bcs_scalar = grid.get_boundary_conditions(
+                {bc_name: bc_value, "const": bc_const}
+            )
+        else:
+            bcs_scalar = grid.get_boundary_conditions({bc_name: bc_value})
+        scalar = ScalarField(grid, data=np.ones(grid.shape))
+        scalar.set_ghost_cells(bcs_scalar)
+        np.testing.assert_allclose(scalar._data_full[0, 1:-1], expected)
+        np.testing.assert_allclose(scalar._data_full[-1, 1:-1], expected)
+        np.testing.assert_allclose(scalar._data_full[1:-1, 0], expected)
+        np.testing.assert_allclose(scalar._data_full[1:-1, -1], expected)
+        # Check corners
+        assert np.isfinite(scalar._data_full[0, 0])
+        assert np.isfinite(scalar._data_full[0, -1])
+        assert np.isfinite(scalar._data_full[-1, 0])
+        assert np.isfinite(scalar._data_full[-1, -1])
+
+        # VectorField with normal BC
+        if bc_name == "mixed":
+            bcs_vector = grid.get_boundary_conditions(
+                {f"normal_{bc_name}": bc_value, "const": bc_const}, rank=1
+            )
+        else:
+            bcs_vector = grid.get_boundary_conditions(
+                {f"normal_{bc_name}": bc_value}, rank=1
+            )
+        vector = VectorField(grid, data=np.ones((2,) + grid.shape))
+        vector.set_ghost_cells(bcs_vector)
+        # Check x-axis boundaries set component 0
+        np.testing.assert_allclose(vector._data_full[0, 0, 1:-1], expected)
+        np.testing.assert_allclose(vector._data_full[0, -1, 1:-1], expected)
+        # Check y-axis boundaries set component 1
+        np.testing.assert_allclose(vector._data_full[1, 1:-1, 0], expected)
+        np.testing.assert_allclose(vector._data_full[1, 1:-1, -1], expected)
+        # Check corners
+        assert np.isfinite(vector._data_full[0, 0, 0])
+        assert np.isfinite(vector._data_full[1, 0, 0])
+        assert np.isfinite(vector._data_full[0, -1, -1])
+        assert np.isfinite(vector._data_full[1, -1, -1])
+
+        # Tensor2Field with normal BC
+        if bc_name == "mixed":
+            bcs_tensor = grid.get_boundary_conditions(
+                {f"normal_{bc_name}": bc_value, "const": bc_const}, rank=2
+            )
+        else:
+            bcs_tensor = grid.get_boundary_conditions(
+                {f"normal_{bc_name}": bc_value}, rank=2
+            )
+        tensor = Tensor2Field(grid, data=np.ones((2, 2) + grid.shape))
+        tensor.set_ghost_cells(bcs_tensor)
+        # Check x-axis boundaries: last index=0
+        np.testing.assert_allclose(tensor._data_full[:, 0, 0, 1:-1], expected)
+        np.testing.assert_allclose(tensor._data_full[:, 0, -1, 1:-1], expected)
+        # Check y-axis boundaries: last index=1
+        np.testing.assert_allclose(tensor._data_full[:, 1, 1:-1, 0], expected)
+        np.testing.assert_allclose(tensor._data_full[:, 1, 1:-1, -1], expected)
+        # Check corners
+        assert np.isfinite(tensor._data_full[0, 0, 0, 0])
+        assert np.isfinite(tensor._data_full[1, 0, 0, 0])
+        assert np.isfinite(tensor._data_full[0, 1, 0, 0])
+        assert np.isfinite(tensor._data_full[1, 1, 0, 0])
+

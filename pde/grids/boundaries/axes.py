@@ -36,6 +36,8 @@ BoundariesData = Union[
 
 BC_LOCAL_KEYS = ["type", "value", *list(BCBase._conditions)]
 
+NORMAL_BC_TYPES = {"normal_value", "normal_derivative", "normal_mixed", "normal_curvature"}
+
 
 def _is_local_bc_data(data: dict[str, Any]) -> bool:
     """Tries to identify whether data specifies a local boundary condition.
@@ -44,6 +46,43 @@ def _is_local_bc_data(data: dict[str, Any]) -> bool:
         data (dict): The data to check
     """
     return any(key in data for key in BC_LOCAL_KEYS)
+
+
+def _is_normal_bc_data(data: dict[str, Any] | str) -> bool:
+    """Check whether data specifies a normal-only boundary condition.
+
+    Args:
+        data: The data to check
+
+    Returns:
+        bool: True if the data specifies a normal-only boundary condition
+    """
+    if isinstance(data, str):
+        return data in NORMAL_BC_TYPES
+    if isinstance(data, dict):
+        if "type" in data and data["type"] in NORMAL_BC_TYPES:
+            return True
+        return any(key in NORMAL_BC_TYPES for key in data)
+    return False
+
+
+def _validate_normal_bc_rank(rank: int, context: str = "") -> None:
+    """Validate that rank is appropriate for normal boundary conditions.
+
+    Args:
+        rank: The tensorial rank to validate
+        context: Additional context for error messages
+
+    Raises:
+        BCDataError: If rank is 0, which is invalid for normal BCs
+    """
+    if rank == 0:
+        msg = (
+            "Normal boundary conditions (normal_value, normal_derivative, "
+            "normal_mixed, normal_curvature) require rank >= 1 "
+            f"(got rank={rank}).{context}"
+        )
+        raise BCDataError(msg)
 
 
 class BoundariesBase:
@@ -181,6 +220,8 @@ class BoundariesList(BoundariesBase):
         if _is_local_bc_data(data):
             # detected identifier signifying that a single condition was specified
             # -> create the same boundary condition for all axes
+            if _is_normal_bc_data(data):
+                _validate_normal_bc_rank(rank, context=" For global normal BC.")
             return [
                 get_boundary_axis(grid, i, data, rank=rank)
                 for i in range(grid.num_axes)
