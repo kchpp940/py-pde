@@ -427,16 +427,13 @@ class NumpyBackend(BackendBase[NumericArray]):
         Returns:
             function: the function
         """
-        import sympy
         from sympy.printing.pycode import PythonCodePrinter
 
-        from ...tools.expressions import SPECIAL_FUNCTIONS
+        from ...tools.expressions import ExpressionBuilder
 
-        # collect all the user functions
-        user_functions = expression.user_funcs.copy()
-        if user_funcs is not None:
-            user_functions.update(user_funcs)
-        user_functions.update(SPECIAL_FUNCTIONS)
+        builder = ExpressionBuilder(
+            expression, user_funcs=user_funcs, single_arg=single_arg
+        )
 
         class NumpyArrayPrinter(PythonCodePrinter):
             """Special sympy printer returning numpy arrays."""
@@ -445,37 +442,4 @@ class NumpyBackend(BackendBase[NumericArray]):
                 arrays = ", ".join(f"asarray({self._print(expr)})" for expr in arr)
                 return f"array(broadcast_arrays({arrays}))"
 
-        printer = NumpyArrayPrinter(
-            {
-                "fully_qualified_modules": False,
-                "inline": True,
-                "allow_unknown_functions": True,
-                "user_functions": {k: k for k in user_functions},
-            }
-        )
-
-        # determine the list of variables that the function depends on
-        variables = (expression.vars,) if single_arg else tuple(expression.vars)
-        constants = tuple(expression.consts)
-
-        # turn the expression into a callable function
-        self._logger.info("Parse sympy expression `%s`", expression._sympy_expr)
-        func = sympy.lambdify(
-            variables + constants,
-            expression._sympy_expr,
-            modules=[user_functions, "numpy"],
-            printer=printer,
-        )
-
-        # Apply the constants if there are any. Note that we use this pattern of a
-        # partial function instead of replacing the constants in the sympy expression
-        # directly since sympy does not work well with numpy arrays.
-        if constants:
-            const_values = tuple(expression.consts[c] for c in constants)
-
-            def result(*args):
-                return func(*args, *const_values)
-
-        else:
-            result = func
-        return result
+        return builder.build_function(NumpyArrayPrinter, ["numpy"])

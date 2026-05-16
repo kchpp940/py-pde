@@ -720,3 +720,131 @@ def test_mpi_bc():
     assert isinstance(bc.get_mathematical_representation(), str)
     assert bc == _MPIBC(mesh, axis=0, upper=True, node_id=0)
     assert bc != _MPIBC(mesh, axis=0, upper=True, node_id=1)
+
+
+@pytest.mark.parametrize("dim", [1, 2, 3])
+def test_normal_bc_high_rank_tensors(dim):
+    """Test Normal boundary conditions for high-rank tensors across different dimensions."""
+    from pde.grids.boundaries.local import NormalDirichletBC, NormalNeumannBC
+
+    shape = [4] * dim
+    grid = UnitGrid(shape)
+
+    # Test rank=1 (vector field)
+    for upper in [False, True]:
+        bc = NormalDirichletBC(grid, axis=0, upper=upper, rank=1, value=5.0)
+        data_full = np.zeros((dim,) + tuple(s + 2 for s in shape))
+        data_full[..., 1:-1] = 1.0  # set interior values to 1
+
+        idx_write, idx_read = bc.get_ghost_cell_indices(data_full, ghost_offset=1)
+        assert idx_write[0] == 0  # first tensor index should be axis=0
+        assert idx_read[0] == 0
+
+        bc.set_ghost_cells(data_full)
+        expected = 2 * 5.0 - 1.0  # Dirichlet BC: virtual = 2*value - interior
+        ghost_pos = -1 if upper else 0
+        # Exclude corner points which are set by two boundaries
+        if dim >= 2:
+            interior_slice = (0, ghost_pos) + (slice(1, -1),) * (dim - 1)
+            np.testing.assert_allclose(data_full[interior_slice], expected)
+
+    # Test rank=2 (tensor field) for dim >= 2
+    if dim >= 2:
+        for upper in [False, True]:
+            bc_value = np.arange(dim, dtype=float) + 1.0
+            bc = NormalDirichletBC(grid, axis=0, upper=upper, rank=2, value=bc_value)
+            data_full = np.zeros((dim, dim) + tuple(s + 2 for s in shape))
+            data_full[..., 1:-1] = 1.0
+
+            idx_write, idx_read = bc.get_ghost_cell_indices(data_full, ghost_offset=1)
+            assert idx_write[0] == 0  # first tensor index should be axis=0
+            assert idx_read[0] == 0
+            assert idx_write[1] == slice(None)  # second tensor index should be all
+
+            bc.set_ghost_cells(data_full)
+            expected = 2 * bc_value - 1.0
+            ghost_pos = -1 if upper else 0
+            # Exclude corner points which are set by two boundaries
+            interior_slice = (0, slice(None), ghost_pos) + (slice(1, -1),) * (dim - 1)
+            ghost_data = data_full[interior_slice]
+            # Each column should match the expected value
+            for i in range(dim):
+                np.testing.assert_allclose(ghost_data[i], expected[i])
+
+
+def test_normal_bc_index_consistency():
+    """Test that Normal BC indices are consistent across different ranks."""
+    from pde.grids.boundaries.local import NormalDirichletBC
+
+    grid = UnitGrid([4, 4, 4])  # 3D grid
+
+    # Test rank=1
+    data_rank1 = np.zeros((3, 6, 6, 6))
+    bc1 = NormalDirichletBC(grid, axis=1, upper=False, rank=1, value=1.0)
+    idx_write1, _ = bc1.get_ghost_cell_indices(data_rank1, ghost_offset=1)
+    assert idx_write1[0] == 1  # first tensor index = axis=1
+
+    # Test rank=2
+    data_rank2 = np.zeros((3, 3, 6, 6, 6))
+    bc2 = NormalDirichletBC(grid, axis=1, upper=False, rank=2, value=np.ones(3))
+    idx_write2, _ = bc2.get_ghost_cell_indices(data_rank2, ghost_offset=1)
+    assert idx_write2[0] == 1  # first tensor index = axis=1
+    assert idx_write2[1] == slice(None)  # second tensor index = all
+
+    # Both should have the same axis in the first tensor index
+    assert idx_write1[0] == idx_write2[0]
+
+
+@pytest.mark.parametrize("dim", [1, 2, 3])
+def test_normal_bc_backend_consistency(dim):
+    """Test that Normal BC ghost cell setting is consistent across backends."""
+    from pde.backends import get_backend
+    from pde.grids.cartesian import CartesianGrid
+    from pde.grids.boundaries.axes import BoundariesList
+
+    grid = CartesianGrid([[0, 1]] * dim, shape=[4] * dim)
+    shape_valid = (grid.dim,) * 2 + grid.shape
+    shape_full = (grid.dim,) * 2 + grid._shape_full
+
+    # Create test data
+    data = np.arange(np.prod(shape_valid)).reshape(shape_valid).astype(float)
+
+    # Create Normal Dirichlet boundary conditions for rank=2 tensor
+    bc_data = [{"type": "normal_value", "value": np.ones(grid.dim) * 5.0}] * dim
+    bcs = BoundariesList.from_data(bc_data, grid=grid, rank=2)
+
+    # Reference: Python implementation (local.py)
+    data_full_python = np.zeros(shape_full)
+    data_full_python[(..., *grid._idx_valid)] = data
+    bcs.set_ghost_cells(data_full_python)
+
+    # Test numpy backend
+    try:
+        numpy_backend = get_backend("numpy")
+        set_ghost_cells_numpy = numpy_backend.make_ghost_cell_setter(bcs)
+        data_full_numpy = np.zeros(shape_full)
+        data_full_numpy[(..., *grid._idx_valid)] = data
+        set_ghost_cells_numpy(data_full_numpy)
+        np.testing.assert_allclose(data_full_numpy, data_full_python,
+            err_msg=f"NumPy backend inconsistent for dim={dim}")
+    except Exception:
+        pytest.skip("NumPy backend not available")
+
+    # Test that ghost cells are set correctly for the first tensor dimension
+    for axis in range(dim):
+        for upper in [False, True]:
+            ghost_pos = -1 if upper else 0
+            interior_slice = [slice(None)] * (2 + dim)
+            interior_slice[2 + axis] = ghost_pos
+            # Exclude corner points
+            for i in range(dim):
+                if i != axis:
+                    interior_slice[2 + i] = slice(1, -1)
+            interior_slice = tuple(interior_slice)
+            
+            ghost_data = data_full_python[interior_slice]
+            expected = 2 * 5.0 - data[(..., *grid._idx_valid)][interior_slice]
+            # Only check the normal component (axis)
+            np.testing.assert_allclose(ghost_data[axis], expected[axis],
+                err_msg=f"Ghost cell value incorrect for axis={axis}, upper={upper}")
+

@@ -269,6 +269,52 @@ class BCBase(metaclass=ABCMeta):
             return f"{field_name}_{field_indices}"
         return f"{field_name}"
 
+    def get_ghost_cell_indices(
+        self,
+        data_full: NumericArray,
+        *,
+        ghost_offset: int | None = 1,
+        read_index: int | None = None,
+    ) -> tuple[list, list]:
+        """Calculate ghost cell write and read indices for this boundary condition.
+
+        Args:
+            data_full (:class:`~numpy.ndarray`):
+                The full field data including ghost points
+            ghost_offset (int, optional):
+                Offset from the boundary to the ghost cell. Use 1 for first-order
+                conditions (reading adjacent cell), 2 for second-order (reading
+                second cell). If None, `read_index` must be provided.
+            read_index (int, optional):
+                Explicit read index in the full array. If provided, overrides
+                `ghost_offset`.
+
+        Returns:
+            tuple: (idx_write, idx_read) - index arrays for ghost cell and read cell
+        """
+        offset = data_full.ndim - self.grid.num_axes
+        idx_offset = [slice(None)] * offset
+        idx_valid = [slice(None)] * self.grid.num_axes
+        idx_write: list[slice | int] = idx_offset + idx_valid
+        idx_write[offset + self.axis] = -1 if self.upper else 0
+        idx_read = idx_write[:]
+
+        if read_index is not None:
+            idx_read[offset + self.axis] = read_index
+        elif ghost_offset is not None:
+            idx_read[offset + self.axis] = (
+                -1 - ghost_offset if self.upper else ghost_offset
+            )
+        else:
+            raise ValueError("Either ghost_offset or read_index must be provided")
+
+        if self.normal:
+            assert offset > 0
+            idx_write[0] = self.axis
+            idx_read[0] = self.axis
+
+        return idx_write, idx_read
+
     def get_mathematical_representation(self, field_name: str = "C") -> str:
         """Return mathematical representation of the boundary condition.
 
@@ -410,6 +456,15 @@ class BCBase(metaclass=ABCMeta):
             return cls.from_str(
                 grid, axis, upper, condition=b_type, rank=rank, value=b_value, **data
             )
+
+        # check if any key is a registered BC type name
+        for key in list(data.keys()):
+            if key in cls._conditions:
+                b_type = key
+                b_value = data.pop(key)
+                return cls.from_str(
+                    grid, axis, upper, condition=b_type, rank=rank, value=b_value, **data
+                )
 
         msg = f"Boundary conditions `{list(data)}` are not supported."
         raise BCDataError(msg)
@@ -722,27 +777,10 @@ class UserBC(BCBase):
 
     def set_ghost_cells(self, data_full: NumericArray, *, args=None) -> None:
         if args is None:
-            # usual case where set_ghost_cells is called automatically. In our case,
-            # won't do anything since we expect the user to call the function manually
-            # with the user data provided as the argument.
             return
 
         if any(t in args for t in ["virtual_point", "value", "derivative"]):
-            # ghost cells will only be set if any of the above keys were supplied
-
-            # prepare the array of slices to index bcs
-            offset = data_full.ndim - self.grid.num_axes  # additional data axes
-            idx_offset = [slice(None)] * offset
-            idx_valid = [slice(1, -1)] * self.grid.num_axes
-            idx_write: list[slice | int] = idx_offset + idx_valid  # type: ignore
-            idx_write[offset + self.axis] = -1 if self.upper else 0
-            idx_read = idx_write[:]
-            idx_read[offset + self.axis] = -2 if self.upper else 1
-
-            if self.normal:
-                assert offset > 0
-                idx_write[offset - 1] = self.axis
-                idx_read[offset - 1] = self.axis
+            idx_write, idx_read = self.get_ghost_cell_indices(data_full, ghost_offset=1)
 
             # get values right next to the boundary
             bndry_values = data_full[tuple(idx_read)]
@@ -1115,19 +1153,10 @@ class ExpressionBC(BCBase):
     def set_ghost_cells(self, data_full: NumericArray, *, args=None) -> None:
         dx = self.grid.discretization[self.axis]
 
-        # prepare the array of slices to index bcs
-        offset = data_full.ndim - self.grid.num_axes  # additional data axes
-        idx_offset = [slice(None)] * offset
-        idx_valid = [slice(1, -1)] * self.grid.num_axes
-        idx_write: list[slice | int] = idx_offset + idx_valid  # type: ignore
-        idx_write[offset + self.axis] = -1 if self.upper else 0
-        idx_read = idx_write[:]
-        idx_read[offset + self.axis] = self._get_value_cell_index(with_ghost_cells=True)
-
-        if self.normal:
-            assert offset > 0
-            idx_write[offset - 1] = self.axis
-            idx_read[offset - 1] = self.axis
+        read_idx = self._get_value_cell_index(with_ghost_cells=True)
+        idx_write, idx_read = self.get_ghost_cell_indices(
+            data_full, read_index=read_idx
+        )
 
         # prepare the arguments
         values = data_full[tuple(idx_read)]
@@ -1610,21 +1639,9 @@ class ConstBC1stOrderBase(ConstBCBase):
 
     def set_ghost_cells(self, data_full: NumericArray, *, args=None) -> None:
         # calculate necessary constants
-        const, factor, index = self.get_virtual_point_data()
+        const, factor, _ = self.get_virtual_point_data()
 
-        # prepare the array of slices to index bcs
-        offset = data_full.ndim - self.grid.num_axes  # additional data axes
-        idx_offset = [slice(None)] * offset
-        idx_valid = [slice(1, -1)] * self.grid.num_axes
-        idx_write: list[slice | int] = idx_offset + idx_valid  # type: ignore
-        idx_write[offset + self.axis] = -1 if self.upper else 0
-        idx_read = idx_write[:]
-        idx_read[offset + self.axis] = index + 1
-
-        if self.normal:
-            assert offset > 0
-            idx_write[offset - 1] = self.axis
-            idx_read[offset - 1] = self.axis
+        idx_write, idx_read = self.get_ghost_cell_indices(data_full, ghost_offset=1)
 
         if self.homogeneous and not np.isscalar(factor):
             # add dimension to const so it can be broadcasted to shape of data_full
@@ -2023,22 +2040,8 @@ class ConstBC2ndOrderBase(ConstBCBase):
         # calculate necessary constants
         data = self.get_virtual_point_data()
 
-        # prepare the array of slices to index bcs
-        offset = data_full.ndim - self.grid.num_axes  # additional data axes
-        idx_offset = [slice(None)] * offset
-        idx_valid = [slice(1, -1)] * self.grid.num_axes
-        idx_write: list[slice | int] = idx_offset + idx_valid  # type: ignore
-        idx_write[offset + self.axis] = -1 if self.upper else 0
-        idx_1 = idx_write[:]
-        idx_1[offset + self.axis] = data[2] + 1
-        idx_2 = idx_write[:]
-        idx_2[offset + self.axis] = data[4] + 1
-
-        if self.normal:
-            assert offset > 0
-            idx_write[offset - 1] = self.axis
-            idx_1[offset - 1] = self.axis
-            idx_2[offset - 1] = self.axis
+        idx_write, idx_1 = self.get_ghost_cell_indices(data_full, ghost_offset=1)
+        _, idx_2 = self.get_ghost_cell_indices(data_full, ghost_offset=2)
 
         # # add dimension to const until it can be broadcasted to shape of data_full
         const, factor1, factor2 = data[0], data[1], data[3]

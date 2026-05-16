@@ -296,208 +296,6 @@ class PDE(SDEBase):
             msg = "Cannot name field `t` since it denotes time"
             raise ValueError(msg)
 
-    def _add_operators_to_expr(
-        self,
-        var: str,
-        expr: ScalarExpression,
-        ops: dict[str, Callable],
-        *,
-        state: FieldBase,
-        backend: BackendBase,
-    ) -> None:
-        """Adds (differential) operators to an expression.
-
-        Args:
-            var (str):
-                The variable that is considered
-            expr (:class:`~pde.tools.expressions.ScalarExpression`):
-                The expression whose operators are being added
-            ops (dict):
-                A dictionary of operators that can be used by this function. Note that
-                this dictionary might be modified in place.
-            state (:class:`~pde.fields.FieldBase`):
-                The field describing the state of the PDE
-            backend (:class:`~pde.backends.base.BackendBase`):
-                The backend used for numerical operations
-        """
-        from sympy import Symbol
-        from sympy.core.function import UndefinedFunction
-
-        for func in self._operators[var]:
-            if func in ops:
-                continue
-
-            # determine boundary conditions for this operator and variable
-            for bc_key, bc in self.bcs.items():
-                bc_var, bc_func = bc_key.split(":")
-                var_match = bc_var == var or bc_var == "*"
-                func_match = bc_func == func or bc_func == "*"
-                if var_match and func_match:  # found a matching boundary condition
-                    self.diagnostics["pde"]["bcs_used"].add(bc_key)  # register it
-                    break  # continue with this BC
-            else:
-                msg = (
-                    "Could not find suitable boundary condition for function "
-                    f"`{func}` applied in equation for `{var}`"
-                )
-                raise RuntimeError(msg)
-
-            # Tell the user what BC we chose for a given operator
-            msg = "Using boundary condition `%s` for operator `%s` in PDE for `%s`"
-            self._logger.info(msg, bc, func, var)
-
-            # Create the function evaluating the operator. Note that we use the `numba`
-            # backend to create operators when `numpy` was selected since the `numpy`
-            # backend itself currently does not implement any operators.
-            dtype = self._cache[backend.name]["dtype"]
-            op_backend: str | BackendBase
-            if backend.implementation == "numpy":
-                from ..tools import mpi
-
-                op_backend = "numba" if mpi.size == 1 else "numba_mpi"
-            else:
-                op_backend = backend
-            try:
-                ops[func] = state.grid.make_operator(
-                    func, bc=bc, backend=op_backend, dtype=dtype
-                )
-            except BCDataError:
-                # wrong data was supplied for the boundary condition
-                raise
-            except Exception as err:
-                err.args += (
-                    f"Problems in boundary condition `{bc}` for operator `{func}` in "
-                    f"PDE for `{var}`",
-                )
-                raise
-
-            if backend.implementation == "torch":
-                # Torch operators have signature (arr, args=None), no output array slot
-                # -> pass bc_args directly as the second argument (args slot)
-                def func_call(expr):
-                    return expr.func(*expr.args, Symbol("bc_args"))
-            else:
-                # For numpy, numba, jax, and other backends, add None and bc_args as
-                # arguments. The `None` indicates that we do not supply an output array,
-                # but expect the operator to construct this itself.
-                def func_call(expr):
-                    return expr.func(*expr.args, Symbol("none"), Symbol("bc_args"))
-
-            # replace the call of undefined functions with the correct arguments
-            expr._sympy_expr = expr._sympy_expr.replace(
-                lambda expr: (
-                    # only modify the relevant operator
-                    isinstance(expr.func, UndefinedFunction)
-                    and expr.name == func  # noqa: B023
-                    # and do not modify it when the bc_args have already been set
-                    and not (
-                        isinstance(expr.args[-1], Symbol)
-                        and expr.args[-1].name == "bc_args"
-                    )
-                ),
-                func_call,
-            )
-
-    def _compile_rhs_single(
-        self,
-        var: str,
-        ops: dict[str, Callable],
-        state: FieldBase,
-        *,
-        backend: BackendBase,
-    ):
-        """Compile a function determining the right hand side for one variable.
-
-        Args:
-            var (str):
-                The variable that is considered
-            ops (dict):
-                A dictionary of operators that can be used by this function. Note that
-                this dictionary might be modified in place
-            state (:class:`~pde.fields.FieldBase`):
-                The field describing the state of the PDE
-            backend (:class:`~pde.backends.base.BackendBase`):
-                The backend used for numerical operations
-
-        Returns:
-            callable: The function calculating the RHS
-        """
-        # modify a copy of the expression and the general operator array
-        expr = self._rhs_expr[var].copy()
-
-        # obtain all (differential) operators for this variable
-        self._add_operators_to_expr(var, expr, ops=ops, state=state, backend=backend)
-
-        # Define the signature of the function to calculate the right hand side. Here,
-        # `variables` denotes all fields the PDE evolves, i.e., the dynamical degrees of
-        # freedom, `t` is the `time`, and `bc_args` are additional arguments that are
-        # simply forwarded to the function setting the boundary conditions. The `none`
-        # is added for consistency with the signature expected by operators, where it
-        # indicates that we do not supply an array to store the output.
-        signature = (*self.variables, "t", "none", "bc_args")
-
-        # We optionally, add explicit variables to denote the grid cell positions if
-        # they are used in the expression
-        if any(expr.depends_on(c) for c in state.grid.axes):
-            # extend the signature with the axes names
-            signature += tuple(state.grid.axes)
-            # inject the spatial coordinates into the expression for the rhs
-            extra_args = tuple(
-                backend.numpy_to_native(state.grid.cell_coords[..., i])
-                for i in range(state.grid.num_axes)
-            )
-
-        else:
-            # expression only depends on the actual variables
-            extra_args = ()
-
-        # check whether all variables are accounted for
-        extra_vars = set(expr.vars) - set(signature)
-        if extra_vars:
-            extra_vars_str = ", ".join(sorted(extra_vars))
-            msg = f"Undefined variable in expression: {extra_vars_str}"
-            raise RuntimeError(msg)
-        expr.vars = signature
-
-        self._logger.info("RHS for `%s` has signature %s", var, signature)
-
-        # prepare the actual function being called in the end
-        func_inner = expr.get_function(
-            backend=backend, single_arg=False, user_funcs=ops
-        )
-
-        if backend.implementation in {"numpy", "numba"}:
-            # Even in the `numpy` backend, we need to prepare the bc_args to be
-            # compatible with numba, since the standard operators in the `numpy`
-            # backend are still compiled with numba by default.
-            from numba.typed import Dict as NumbaDict
-
-            def rhs_func(*args) -> NumericArray:
-                """Wrapper that inserts the extra arguments and initialized bc_args."""
-                bc_args = NumbaDict()  # args for differential operators
-                bc_args["t"] = args[-1]  # pass time to differential operators
-                # Here, the `None` is required by the signature we choose. It
-                # essentially indicates that we do not supply an output array,
-                # consistent with the definition of operators.
-                return func_inner(*args, None, bc_args, *extra_args)  # type: ignore
-
-        elif backend.implementation in {"jax", "torch"}:
-
-            def rhs_func(*args) -> jax.Array | torch.Tensor:  # type: ignore
-                """Wrapper that inserts the extra arguments and initialized bc_args."""
-                bc_args = {"t": args[-1]}
-                # Here, the `None` is required by the signature we choose. It
-                # essentially indicates that we do not supply an output array,
-                # consistent with the definition of operators.
-                return func_inner(*args, None, bc_args, *extra_args)  # type: ignore
-
-        else:
-            msg = f"Backend `{backend}` is not implemented"
-            raise NotImplementedError(msg)
-
-        # compile the function if necessary
-        return backend.compile_function(rhs_func)
-
     def _prepare_cache(self, state: TField, *, backend: BackendBase) -> dict[str, Any]:
         """Prepare the expression by setting internal variables in the cache.
 
@@ -552,17 +350,15 @@ class PDE(SDEBase):
 
         # check compatibility of constants and update the rhs accordingly
         for name, value in self.consts.items():
-            # check whether the constant has a supported value
             if np.isscalar(value):
-                pass  # this simple case is fine
+                pass
             elif isinstance(value, DataFieldBase):
-                # constant is a field, which might need to be split in MPI simulation
                 if state.grid._mesh is not None:
                     value.grid.assert_grid_compatible(state.grid._mesh.basegrid)
                     value = state.grid._mesh.split_field_data_mpi(value.data)
                 else:
                     value.grid.assert_grid_compatible(state.grid)
-                    value = value.data  # just keep the actual discretized data
+                    value = value.data
             else:
                 msg = f"Constant has unsupported type {value.__class__}"
                 raise TypeError(msg)
@@ -570,36 +366,26 @@ class PDE(SDEBase):
             for rhs in self._rhs_expr.values():
                 rhs.consts[name] = value  # type: ignore
 
-        # obtain functions used in the expression
-        ops_general: dict[str, Callable] = {}
+        # Build RHS functions using the unified builder - THIS IS THE ONLY ENTRY POINT
+        # for RHS construction. No context assembly or backend branching happens here.
+        from ..tools.expressions import PdeRhsBuilder
 
-        # create special operators if necessary
-        operators = self.diagnostics["pde"]["operators"]
-        if "dot" in operators:
-            # add dot product between two vector fields. This can for instance
-            # appear when two gradients of scalar fields need to be multiplied
-            ops_general["dot"] = VectorField(state.grid).make_dot_operator(backend)
+        builder = PdeRhsBuilder(
+            variables=self.variables,
+            expressions=self._rhs_expr,
+            operators=self._operators,
+            grid=state.grid,
+            bcs=self.bcs,
+            backend=backend,
+            dtype=dtype,
+        )
 
-        if "inner" in operators:
-            # inner is a synonym for dot product operator
-            ops_general["inner"] = VectorField(state.grid).make_dot_operator(backend)
-
-        if "outer" in operators and backend != "torch":
-            # generate an operator that calculates an outer product
-            vec_field = VectorField(state.grid)
-            ops_general["outer"] = vec_field.make_outer_prod_operator(backend)
-
-        if "integral" in operators:
-            # add an operator that integrates a field
-            ops_general["integral"] = state.grid.make_integrator(backend)
-
-        # Create the right hand sides for all variables. It is important to do this in a
-        # separate function, so the closures work reliably
-        self.diagnostics["pde"]["bcs_used"] = set()  # keep track of the used BCs
         cache["rhs_funcs"] = [
-            self._compile_rhs_single(var, ops_general.copy(), state, backend=backend)
-            for var in self.variables
+            builder.build_rhs_function(var) for var in self.variables
         ]
+
+        # collect used BCs from the builder
+        self.diagnostics["pde"]["bcs_used"] = builder.get_used_bcs()
 
         # check whether there are boundary conditions that have not been used
         bcs_left = set(self.bcs.keys()) - self.diagnostics["pde"]["bcs_used"] - {"*:*"}

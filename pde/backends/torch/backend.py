@@ -539,22 +539,15 @@ class TorchBackend(BackendBase[torch.Tensor]):
         Returns:
             function: the function
         """
-        import sympy
         from sympy.printing.pycode import PythonCodePrinter
 
+        from ...tools.expressions import ExpressionBuilder
         from .utils import SPECIAL_FUNCTIONS_TORCH
 
-        # collect all the user functions
-        user_functions = expression.user_funcs.copy()
-        if user_funcs is not None:
-            user_functions.update(user_funcs)
-        user_functions.update(SPECIAL_FUNCTIONS_TORCH)
-
-        user_functions = {
-            k: self.compile_function(v) for k, v in user_functions.items()
-        }
-
-        # initialize the printer that deals with numpy arrays correctly
+        builder = ExpressionBuilder(
+            expression, user_funcs=user_funcs, single_arg=single_arg
+        )
+        builder.user_functions.update(SPECIAL_FUNCTIONS_TORCH)
 
         class ListArrayPrinter(PythonCodePrinter):
             """Special sympy printer returning arrays as lists."""
@@ -563,44 +556,17 @@ class TorchBackend(BackendBase[torch.Tensor]):
                 arrays = ", ".join(f"{self._print(expr)}" for expr in arr)
                 return f"[{arrays}]"
 
-        printer = ListArrayPrinter(
-            {
-                "fully_qualified_modules": False,
-                "inline": True,
-                "allow_unknown_functions": True,
-                "user_functions": {k: k for k in user_functions},
-            }
+        func = builder.build_function(
+            ListArrayPrinter,
+            ["torch"],
+            func_transform=self.compile_function,
+            const_transform=self.numpy_to_native,
         )
 
-        # determine the list of variables that the function depends on
-        variables = (expression.vars,) if single_arg else tuple(expression.vars)
-        constants = tuple(expression.consts)
-
-        # turn the expression into a callable function
-        self._logger.info("Parse sympy expression `%s`", expression._sympy_expr)
-        func = sympy.lambdify(
-            variables + constants,
-            expression._sympy_expr,
-            modules=[user_functions, "torch"],
-            printer=printer,
-        )
-
-        # Apply the constants if there are any. Note that we use this pattern of a
-        # partial function instead of replacing the constants in the sympy expression
-        # directly since sympy does not work well with numpy arrays.
-        if constants:
-            const_values = tuple(
-                self.numpy_to_native(expression.consts[c]) for c in constants
-            )
-
+        if builder.constants:
             func = self.compile_function(func)
 
-            def result(*args):
-                return func(*args, *const_values)
-
-        else:
-            result = func
-        return self.compile_function(result, to_device=True)
+        return self.compile_function(func, to_device=True)
 
     def make_gaussian_noise(
         self, field: TField, *, rng: np.random.Generator

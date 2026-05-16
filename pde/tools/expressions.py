@@ -95,6 +95,366 @@ SPECIAL_FUNCTIONS: dict[str, Callable] = {
 }
 
 
+class ExpressionBuilder:
+    """Unified builder for expression evaluation across all backends.
+
+    This class centralizes the construction of expression functions, ensuring
+    consistent handling of special functions, user functions, constants,
+    and error reporting across numpy, numba, jax, and torch backends.
+
+    Backends should use this builder instead of duplicating the assembly logic.
+    """
+
+    def __init__(
+        self,
+        expression: "ExpressionBase",
+        *,
+        user_funcs: dict[str, Callable] | None = None,
+        single_arg: bool = False,
+    ):
+        """Initialize the expression builder.
+
+        Args:
+            expression: The expression to build a function for
+            user_funcs: Additional functions available in the expression
+            single_arg: Whether the function accepts all variables in a single array
+        """
+        self.expression = expression
+        self.single_arg = single_arg
+
+        # Assemble the complete function dictionary - this is the single source
+        # of truth for function resolution across all backends
+        self.user_functions: dict[str, Callable] = {}
+        self.user_functions.update(expression.user_funcs)
+        if user_funcs is not None:
+            self.user_functions.update(user_funcs)
+        self.user_functions.update(SPECIAL_FUNCTIONS)
+
+        # Determine variables and constants
+        self.variables = (expression.vars,) if single_arg else tuple(expression.vars)
+        self.constants = tuple(expression.consts)
+
+    def get_printer_kwargs(self) -> dict[str, Any]:
+        """Get kwargs for sympy printer.
+
+        Returns:
+            dict: Keyword arguments for sympy printer initialization
+        """
+        return {
+            "fully_qualified_modules": False,
+            "inline": True,
+            "allow_unknown_functions": True,
+            "user_functions": {k: k for k in self.user_functions},
+        }
+
+    def build_function(
+        self,
+        printer_cls: type,
+        modules: list[Any],
+        func_transform: Callable[[Callable], Callable] | None = None,
+        const_transform: Callable[[Any], Any] | None = None,
+    ) -> Callable[..., NumberOrArray]:
+        """Build the expression function using the provided backend-specific components.
+
+        Args:
+            printer_cls: Sympy printer class to use
+            modules: Modules for sympy lambdify
+            func_transform: Optional transform to apply to each user function
+            const_transform: Optional transform to apply to constant values
+
+        Returns:
+            Callable evaluating the expression
+        """
+        import sympy
+
+        # Transform functions if needed
+        user_funcs = self.user_functions
+        if func_transform is not None:
+            user_funcs = {k: func_transform(v) for k, v in user_funcs.items()}
+
+        # Create printer
+        printer = printer_cls(self.get_printer_kwargs())
+
+        # Build the function
+        _base_logger.info(
+            "Parse sympy expression `%s`", self.expression._sympy_expr
+        )
+        func = sympy.lambdify(
+            self.variables + self.constants,
+            self.expression._sympy_expr,
+            modules=[user_funcs, *modules],
+            printer=printer,
+        )
+
+        # Handle constants
+        if self.constants:
+            if const_transform is not None:
+                const_values = tuple(
+                    const_transform(self.expression.consts[c])
+                    for c in self.constants
+                )
+            else:
+                const_values = tuple(
+                    self.expression.consts[c] for c in self.constants
+                )
+
+            def result(*args):
+                    return func(*args, *const_values)
+
+            return result
+
+        return func
+
+
+class PdeRhsBuilder:
+    """End-to-end builder for PDE right-hand side expressions.
+
+    This class encapsulates the COMPLETE logic for building a PDE RHS function,
+    from expression rewriting → operator creation → bc_args injection → constant
+    merging → final function compilation. It forms a single, non-forking execution
+    path that ensures numpy and numba backends use the EXACT same construction logic.
+
+    PDE classes should ONLY pass parameters to this builder and call
+    `build_rhs_function(var)` to get the final compiled RHS. No additional
+    context assembly or backend branching should be done in the PDE class.
+
+    Args:
+        variables: Tuple of variable names
+        expressions: Dictionary mapping variable names to their expressions
+        operators: Dictionary mapping variable names to sets of operator names
+        grid: The grid on which the PDE is defined
+        bcs: Boundary conditions dictionary
+        backend: The backend used for numerical operations
+        dtype: The data type to use for operators
+    """
+
+    def __init__(
+        self,
+        variables: tuple[str, ...],
+        expressions: dict[str, "ScalarExpression"],
+        operators: dict[str, set[str]],
+        grid: "GridBase",
+        bcs: dict[str, Any],
+        backend: "BackendBase",
+        dtype: np.dtype,
+    ):
+        self.variables = variables
+        self.expressions = expressions
+        self.operators = operators
+        self.grid = grid
+        self.bcs = bcs
+        self.backend = backend
+        self.dtype = dtype
+
+        self._bcs_used: set[str] = set()
+        self._make_bc_args = self._create_bc_args_factory()
+
+    def _create_bc_args_factory(self) -> Callable[[float], Any]:
+        """Create the bc_args factory based on backend type.
+
+        This is the SINGLE source of truth for bc_args creation across all backends.
+        """
+        if self.backend.implementation in {"numpy", "numba"}:
+            from numba import types
+            from numba.typed import Dict as NumbaDict
+
+            def make_bc_args(t: float) -> Any:
+                bc_args = NumbaDict.empty(
+                    key_type=types.string, value_type=types.double
+                )
+                bc_args["t"] = t
+                return bc_args
+        else:
+            def make_bc_args(t: float) -> dict[str, float]:
+                return {"t": t}
+
+        return make_bc_args
+
+    def _resolve_operator_backend(self) -> str | "BackendBase":
+        """Determine the actual backend to use for operator creation.
+
+        This is the SINGLE source of truth for operator backend selection.
+        """
+        if self.backend.implementation == "numpy":
+            from ..tools import mpi
+
+            return "numba" if mpi.size == 1 else "numba_mpi"
+        return self.backend
+
+    def _rewrite_expression(
+        self,
+        expr: "ScalarExpression",
+        var: str,
+        ops: dict[str, Callable],
+    ) -> None:
+        """Rewrite the sympy expression to inject operator calls with correct signatures.
+
+        This method modifies expr._sympy_expr in place to replace undefined
+        function calls with properly parameterized operator calls.
+        """
+        from sympy import Symbol
+        from sympy.core.function import UndefinedFunction
+
+        all_operators = self.operators.get(var, set())
+
+        for func in all_operators:
+            if func in ops:
+                continue
+
+            # determine boundary conditions for this operator and variable
+            for bc_key, bc in self.bcs.items():
+                bc_var, bc_func = bc_key.split(":")
+                var_match = bc_var == var or bc_var == "*"
+                func_match = bc_func == func or bc_func == "*"
+                if var_match and func_match:
+                    self._bcs_used.add(bc_key)
+                    break
+            else:
+                msg = (
+                    "Could not find suitable boundary condition for function "
+                    f"`{func}` applied in equation for `{var}`"
+                )
+                raise RuntimeError(msg)
+
+            _base_logger.info(
+                "Using boundary condition `%s` for operator `%s` in PDE for `%s`",
+                bc,
+                func,
+                var,
+            )
+
+            op_backend = self._resolve_operator_backend()
+            try:
+                ops[func] = self.grid.make_operator(
+                    func, bc=bc, backend=op_backend, dtype=self.dtype
+                )
+            except BCDataError:
+                raise
+            except Exception as err:
+                err.args += (
+                    f"Problems in boundary condition `{bc}` for operator `{func}` in "
+                    f"PDE for `{var}`",
+                )
+                raise
+
+            # replace undefined function calls with correct operator signatures
+            if self.backend.implementation == "torch":
+                def func_call(expr):
+                    return expr.func(*expr.args, Symbol("bc_args"))
+            else:
+                def func_call(expr):
+                    return expr.func(*expr.args, Symbol("none"), Symbol("bc_args"))
+
+            expr._sympy_expr = expr._sympy_expr.replace(
+                lambda expr: (
+                    isinstance(expr.func, UndefinedFunction)
+                    and expr.name == func  # noqa: B023
+                    and not (
+                        isinstance(expr.args[-1], Symbol)
+                        and expr.args[-1].name == "bc_args"
+                    )
+                ),
+                func_call,
+            )
+
+    def _build_signature(
+        self,
+        expr: "ScalarExpression",
+    ) -> tuple[tuple[str, ...], tuple[Any, ...]]:
+        """Build the function signature and extra_args for spatial coordinates.
+
+        Returns:
+            Tuple of (signature, extra_args)
+        """
+        signature: tuple[str, ...] = (*self.variables, "t", "none", "bc_args")
+
+        if any(expr.depends_on(c) for c in self.grid.axes):
+            signature += tuple(self.grid.axes)
+            extra_args = tuple(
+                self.backend.numpy_to_native(self.grid.cell_coords[..., i])
+                for i in range(self.grid.num_axes)
+            )
+        else:
+            extra_args = ()
+
+        return signature, extra_args
+
+    def build_rhs_function(self, var: str) -> Callable[..., "NumericArray"]:
+        """Build the COMPLETE RHS function for a single variable.
+
+        This is the ONLY entry point for PDE classes. It performs:
+        1. Expression rewriting (operator call signature injection)
+        2. Operator creation with correct backend selection
+        3. Signature building
+        4. Constant merging
+        5. Function compilation via ExpressionBuilder
+
+        Args:
+            var: The variable name to build the RHS for
+
+        Returns:
+            Compiled RHS function ready for use by the solver
+        """
+        from ..fields import VectorField
+
+        expr = self.expressions[var].copy()
+
+        # Step 1: Assemble all operators (special + general + differential)
+        ops: dict[str, Callable] = {}
+        ops.update(SPECIAL_FUNCTIONS)
+
+        all_operators = self.operators.get(var, set())
+        if "dot" in all_operators:
+            ops["dot"] = VectorField(self.grid).make_dot_operator(self.backend)
+        if "inner" in all_operators:
+            ops["inner"] = VectorField(self.grid).make_dot_operator(self.backend)
+        if "outer" in all_operators and self.backend.implementation != "torch":
+            ops["outer"] = VectorField(self.grid).make_outer_prod_operator(
+                self.backend
+            )
+        if "integral" in all_operators:
+            ops["integral"] = self.grid.make_integrator(self.backend)
+
+        # Step 2: Rewrite expression to inject operator calls (creates differential ops)
+        self._rewrite_expression(expr, var, ops)
+
+        # Step 3: Build signature and extra_args
+        signature, extra_args = self._build_signature(expr)
+
+        # Step 4: Validate signature
+        extra_vars = set(expr.vars) - set(signature)
+        if extra_vars:
+            extra_vars_str = ", ".join(sorted(extra_vars))
+            msg = f"Undefined variable in expression: {extra_vars_str}"
+            raise RuntimeError(msg)
+        expr.vars = signature
+
+        _base_logger.info("RHS for `%s` has signature %s", var, signature)
+
+        # Step 5: Build inner function via ExpressionBuilder (single execution path)
+        func_inner = expr.get_function(
+            backend=self.backend, single_arg=False, user_funcs=ops
+        )
+
+        # Step 6: Wrap with bc_args injection
+        make_bc_args = self._make_bc_args
+
+        def rhs_func(*args: Any) -> "NumericArray":
+            t = args[-1]
+            bc_args = make_bc_args(t)
+            return func_inner(*args, None, bc_args, *extra_args)  # type: ignore
+
+        # Step 7: Final compilation (backend-specific)
+        return self.backend.compile_function(rhs_func)
+
+    def get_used_bcs(self) -> set[str]:
+        """Return the set of boundary condition keys used during building.
+
+        Must be called AFTER all calls to build_rhs_function.
+        """
+        return self._bcs_used.copy()
+
+
 def parse_expr_guarded(expression: str, symbols=None, functions=None) -> basic.Basic:
     """Parse an expression using sympy with extra guards.
 
@@ -1066,7 +1426,9 @@ def evaluate(
 
     # calculate the result of the expression
     func = expr.get_function(single_arg=False, user_funcs=ops, backend=backend)
-    if backend.implementation == "numba":
+    if backend.implementation in {"numpy", "numba"}:
+        # Both numpy and numba backends use numba-compiled operators, which
+        # require bc_args to be a numba typed dictionary.
         from numba import types
         from numba.typed import Dict as NumbaDict
 
@@ -1092,6 +1454,9 @@ __all__ = [
     "ExpressionBase",
     "ScalarExpression",
     "TensorExpression",
+    "ExpressionBuilder",
+    "PdeRhsBuilder",
+    "SPECIAL_FUNCTIONS",
     "evaluate",
     "parse_number",
 ]

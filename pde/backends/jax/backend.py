@@ -261,7 +261,7 @@ class JaxBackend(BackendBase[jax.Array]):
                 data_valid = data_full[..., 1:-1]
                 val = vp_value(data_valid, (np_idx,), args=args)
                 if normal:
-                    return data_full.at[..., axis, vp_idx].set(val)
+                    return data_full.at[axis, vp_idx].set(val)
                 return data_full.at[..., vp_idx].set(val)
 
         elif bc.grid.num_axes == 2:  # 2d grid
@@ -274,7 +274,7 @@ class JaxBackend(BackendBase[jax.Array]):
                     val = vp_value(data_valid, (np_idx, slice(None)), args=args)
                     assert val.shape == value_shape
                     if normal:
-                        return data_full.at[..., axis, vp_idx, 1:-1].set(val)
+                        return data_full.at[axis, ..., vp_idx, 1:-1].set(val)
                     return data_full.at[..., vp_idx, 1:-1].set(val)
 
             elif axis == 1:
@@ -286,7 +286,7 @@ class JaxBackend(BackendBase[jax.Array]):
                     val = vp_value(data_valid, (slice(None), np_idx), args=args)
                     assert val.shape == value_shape
                     if normal:
-                        return data_full.at[..., axis, 1:-1, vp_idx].set(val)
+                        return data_full.at[axis, ..., 1:-1, vp_idx].set(val)
                     return data_full.at[..., 1:-1, vp_idx].set(val)
 
         elif bc.grid.num_axes == 3:  # 3d grid
@@ -301,7 +301,7 @@ class JaxBackend(BackendBase[jax.Array]):
                     )
                     assert val.shape == value_shape
                     if normal:
-                        return data_full.at[..., axis, vp_idx, 1:-1, 1:-1].set(val)
+                        return data_full.at[axis, ..., vp_idx, 1:-1, 1:-1].set(val)
                     return data_full.at[..., vp_idx, 1:-1, 1:-1].set(val)
 
             elif axis == 1:
@@ -315,7 +315,7 @@ class JaxBackend(BackendBase[jax.Array]):
                     )
                     assert val.shape == value_shape
                     if normal:
-                        return data_full.at[..., axis, 1:-1, vp_idx, 1:-1].set(val)
+                        return data_full.at[axis, ..., 1:-1, vp_idx, 1:-1].set(val)
                     return data_full.at[..., 1:-1, vp_idx, 1:-1].set(val)
 
             elif axis == 2:
@@ -329,7 +329,7 @@ class JaxBackend(BackendBase[jax.Array]):
                     )
                     assert val.shape == value_shape
                     if normal:
-                        return data_full.at[..., axis, 1:-1, 1:-1, vp_idx].set(val)
+                        return data_full.at[axis, ..., 1:-1, 1:-1, vp_idx].set(val)
                     return data_full.at[..., 1:-1, 1:-1, vp_idx].set(val)
 
         else:
@@ -709,19 +709,13 @@ class JaxBackend(BackendBase[jax.Array]):
         Returns:
             function: the function
         """
-        import sympy
         from sympy.printing.numpy import JaxPrinter
 
-        # collect all the user functions
-        user_functions = expression.user_funcs.copy()
-        if user_funcs is not None:
-            user_functions.update(user_funcs)
+        from ...tools.expressions import ExpressionBuilder
 
-        user_functions = {
-            k: self.compile_function(v) for k, v in user_functions.items()
-        }
-
-        # initialize the printer that deals with numpy arrays correctly
+        builder = ExpressionBuilder(
+            expression, user_funcs=user_funcs, single_arg=single_arg
+        )
 
         class ListArrayPrinter(JaxPrinter):
             """Special sympy printer returning arrays as lists."""
@@ -730,44 +724,17 @@ class JaxBackend(BackendBase[jax.Array]):
                 arrays = ", ".join(f"{self._print(expr)}" for expr in arr)
                 return f"[{arrays}]"
 
-        printer = ListArrayPrinter(
-            {
-                "fully_qualified_modules": False,
-                "inline": True,
-                "allow_unknown_functions": True,
-                "user_functions": {k: k for k in user_functions},
-            }
+        func = builder.build_function(
+            ListArrayPrinter,
+            ["jax"],
+            func_transform=self.compile_function,
+            const_transform=self.numpy_to_native,
         )
 
-        # determine the list of variables that the function depends on
-        variables = (expression.vars,) if single_arg else tuple(expression.vars)
-        constants = tuple(expression.consts)
-
-        # turn the expression into a callable function
-        self._logger.info("Parse sympy expression `%s`", expression._sympy_expr)
-        func = sympy.lambdify(
-            variables + constants,
-            expression._sympy_expr,
-            modules=[user_functions, "jax"],
-            printer=printer,
-        )
-
-        # Apply the constants if there are any. Note that we use this pattern of a
-        # partial function instead of replacing the constants in the sympy expression
-        # directly since sympy does not work well with numpy arrays.
-        if constants:
-            const_values = tuple(
-                self.numpy_to_native(expression.consts[c]) for c in constants
-            )
-
+        if builder.constants:
             func = self.compile_function(func)
 
-            def result(*args):
-                return func(*args, *const_values)
-
-        else:
-            result = func
-        return self.compile_function(result)
+        return self.compile_function(func)
 
     def _make_expression_array(
         self, expression: TensorExpression, *, single_arg: bool = True

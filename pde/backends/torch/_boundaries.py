@@ -111,49 +111,69 @@ class TorchConstBC1stOrderBoundary(TorchOperatorBase):
         # set local boundary conditions at the right place
         if num_axes == 1:
             if normal:
-                val_field = data_full[..., axis, self.i_read]
+                val_field = data_full[axis, self.i_read]
             else:
                 val_field = data_full[..., self.i_read]
-            data_full[..., self.i_write] = self.const + self.factor * val_field
+            if normal:
+                data_full[axis, self.i_write] = self.const + self.factor * val_field
+            else:
+                data_full[..., self.i_write] = self.const + self.factor * val_field
 
         elif num_axes == 2:
             if axis == 0:
                 if normal:
-                    val_field = data_full[..., axis, self.i_read, :]
+                    val_field = data_full[axis, ..., self.i_read, :]
                 else:
                     val_field = data_full[..., self.i_read, :]
-                data_full[..., self.i_write, :] = self.const + self.factor * val_field
+                if normal:
+                    data_full[axis, ..., self.i_write, :] = self.const + self.factor * val_field
+                else:
+                    data_full[..., self.i_write, :] = self.const + self.factor * val_field
 
             elif axis == 1:
                 if normal:
-                    val_field = data_full[..., axis, :, self.i_read]
+                    val_field = data_full[axis, ..., :, self.i_read]
                 else:
                     val_field = data_full[..., self.i_read]
-                data_full[..., self.i_write] = self.const + self.factor * val_field
+                if normal:
+                    data_full[axis, ..., :, self.i_write] = self.const + self.factor * val_field
+                else:
+                    data_full[..., self.i_write] = self.const + self.factor * val_field
 
         elif num_axes == 3:
             if axis == 0:
                 if normal:
-                    val_field = data_full[..., axis, self.i_read, :, :]
+                    val_field = data_full[axis, ..., self.i_read, :, :]
                 else:
                     val_field = data_full[..., self.i_read, :, :]
-                data_full[..., self.i_write, :, :] = (
-                    self.const + self.factor * val_field
-                )
+                if normal:
+                    data_full[axis, ..., self.i_write, :, :] = (
+                        self.const + self.factor * val_field
+                    )
+                else:
+                    data_full[..., self.i_write, :, :] = (
+                        self.const + self.factor * val_field
+                    )
 
             elif axis == 1:
                 if normal:
-                    val_field = data_full[..., axis, :, self.i_read, :]
+                    val_field = data_full[axis, ..., :, self.i_read, :]
                 else:
                     val_field = data_full[..., self.i_read, :]
-                data_full[..., self.i_write, :] = self.const + self.factor * val_field
+                if normal:
+                    data_full[axis, ..., :, self.i_write, :] = self.const + self.factor * val_field
+                else:
+                    data_full[..., self.i_write, :] = self.const + self.factor * val_field
 
             elif axis == 2:
                 if normal:
-                    val_field = data_full[..., axis, :, :, self.i_read]
+                    val_field = data_full[axis, ..., :, :, self.i_read]
                 else:
                     val_field = data_full[..., self.i_read]
-                data_full[..., self.i_write] = self.const + self.factor * val_field
+                if normal:
+                    data_full[axis, ..., :, :, self.i_write] = self.const + self.factor * val_field
+                else:
+                    data_full[..., self.i_write] = self.const + self.factor * val_field
 
         else:
             raise NotImplementedError
@@ -221,34 +241,43 @@ class TorchConstBC2ndOrderBoundary(TorchOperatorBase):
         # set local boundary conditions at the right place
         if num_axes == 1:
             if normal:
-                val1 = data_full[..., axis, self.i1]
-                val2 = data_full[..., axis, self.i2]
+                val1 = data_full[axis, self.i1]
+                val2 = data_full[axis, self.i2]
             else:
                 val1 = data_full[..., self.i1]
                 val2 = data_full[..., self.i2]
 
-            data_full[..., self.i_write] = self.value + self.f1 * val1 + self.f2 * val2
+            if normal:
+                data_full[axis, self.i_write] = self.value + self.f1 * val1 + self.f2 * val2
+            else:
+                data_full[..., self.i_write] = self.value + self.f1 * val1 + self.f2 * val2
 
         elif num_axes == 2:
             if axis == 0:
                 if normal:
-                    val1 = data_full[..., axis, self.i1, 1:-1]
-                    val2 = data_full[..., axis, self.i2, 1:-1]
+                    val1 = data_full[axis, ..., self.i1, 1:-1]
+                    val2 = data_full[axis, ..., self.i2, 1:-1]
                 else:
                     val1 = data_full[..., self.i1, 1:-1]
                     val2 = data_full[..., self.i2, 1:-1]
                 virtual_point = self.value + self.f1 * val1 + self.f2 * val2
-                data_full[..., self.i_write, 1:-1] = virtual_point
+                if normal:
+                    data_full[axis, ..., self.i_write, 1:-1] = virtual_point
+                else:
+                    data_full[..., self.i_write, 1:-1] = virtual_point
 
             elif axis == 1:
                 if normal:
-                    val1 = data_full[..., axis, 1:-1, self.i1]
-                    val2 = data_full[..., axis, 1:-1, self.i2]
+                    val1 = data_full[axis, ..., 1:-1, self.i1]
+                    val2 = data_full[axis, ..., 1:-1, self.i2]
                 else:
                     val1 = data_full[..., 1:-1, self.i1]
                     val2 = data_full[..., 1:-1, self.i2]
                 virtual_point = self.value + self.f1 * val1 + self.f2 * val2
-                data_full[..., 1:-1, self.i_write] = virtual_point
+                if normal:
+                    data_full[axis, ..., 1:-1, self.i_write] = virtual_point
+                else:
+                    data_full[..., 1:-1, self.i_write] = virtual_point
 
         else:
             raise NotImplementedError

@@ -120,7 +120,22 @@ def torch_hypot(x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
     return torch.hypot(torch.as_tensor(x1), torch.as_tensor(x2))
 
 
+def torch_erf(x: torch.Tensor) -> torch.Tensor:
+    """Return the error function of `x` using torch.
+
+    Args:
+        x (:class:`torch.Tensor`):
+            Input values.
+
+    Returns:
+        :class:`torch.Tensor`:
+            Tensor containing the element-wise error function of `x`.
+    """
+    return torch.erf(torch.as_tensor(x))
+
+
 SPECIAL_FUNCTIONS_TORCH: dict[str, Callable] = {
     "Heaviside": torch_heaviside,
     "hypot": torch_hypot,
+    "erf": torch_erf,
 }

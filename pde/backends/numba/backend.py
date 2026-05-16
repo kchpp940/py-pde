@@ -212,7 +212,7 @@ class NumbaBackend(NumpyBackend):
                 data_valid = data_full[..., 1:-1]
                 val = vp_value(data_valid, (np_idx,), args=args)
                 if normal:
-                    data_full[..., axis, vp_idx] = val
+                    data_full[axis, vp_idx] = val
                 else:
                     data_full[..., vp_idx] = val
 
@@ -227,7 +227,7 @@ class NumbaBackend(NumpyBackend):
                     for j in range(num_y):
                         val = vp_value(data_valid, (np_idx, j), args=args)
                         if normal:
-                            data_full[..., axis, vp_idx, j + 1] = val
+                            data_full[axis, ..., vp_idx, j + 1] = val
                         else:
                             data_full[..., vp_idx, j + 1] = val
 
@@ -241,7 +241,7 @@ class NumbaBackend(NumpyBackend):
                     for i in range(num_x):
                         val = vp_value(data_valid, (i, np_idx), args=args)
                         if normal:
-                            data_full[..., axis, i + 1, vp_idx] = val
+                            data_full[axis, ..., i + 1, vp_idx] = val
                         else:
                             data_full[..., i + 1, vp_idx] = val
 
@@ -257,7 +257,7 @@ class NumbaBackend(NumpyBackend):
                         for k in range(num_z):
                             val = vp_value(data_valid, (np_idx, j, k), args=args)
                             if normal:
-                                data_full[..., axis, vp_idx, j + 1, k + 1] = val
+                                data_full[axis, ..., vp_idx, j + 1, k + 1] = val
                             else:
                                 data_full[..., vp_idx, j + 1, k + 1] = val
 
@@ -272,7 +272,7 @@ class NumbaBackend(NumpyBackend):
                         for k in range(num_z):
                             val = vp_value(data_valid, (i, np_idx, k), args=args)
                             if normal:
-                                data_full[..., axis, i + 1, vp_idx, k + 1] = val
+                                data_full[axis, ..., i + 1, vp_idx, k + 1] = val
                             else:
                                 data_full[..., i + 1, vp_idx, k + 1] = val
 
@@ -287,7 +287,7 @@ class NumbaBackend(NumpyBackend):
                         for j in range(num_y):
                             val = vp_value(data_valid, (i, j, np_idx), args=args)
                             if normal:
-                                data_full[..., axis, i + 1, j + 1, vp_idx] = val
+                                data_full[axis, ..., i + 1, j + 1, vp_idx] = val
                             else:
                                 data_full[..., i + 1, j + 1, vp_idx] = val
 
@@ -1217,27 +1217,13 @@ class NumbaBackend(NumpyBackend):
         Returns:
             function: the function
         """
-        import sympy
         from sympy.printing.pycode import PythonCodePrinter
 
-        from ...tools.expressions import SPECIAL_FUNCTIONS
+        from ...tools.expressions import ExpressionBuilder
 
-        # collect all the user functions
-        user_functions = expression.user_funcs.copy()
-        if user_funcs is not None:
-            user_functions.update(user_funcs)
-        user_functions.update(SPECIAL_FUNCTIONS)
-
-        # transform the user functions, so they can be compiled using numba
-        def compile_func(func):
-            if isinstance(func, np.ufunc):
-                # this is a work-around that allows to compile numpy ufuncs
-                return self.compile_function(lambda *args: func(*args))
-            return self.compile_function(func)
-
-        user_functions = {k: compile_func(v) for k, v in user_functions.items()}
-
-        # initialize the printer that deals with numpy arrays correctly
+        builder = ExpressionBuilder(
+            expression, user_funcs=user_funcs, single_arg=single_arg
+        )
 
         class ListArrayPrinter(PythonCodePrinter):
             """Special sympy printer returning arrays as lists."""
@@ -1246,42 +1232,21 @@ class NumbaBackend(NumpyBackend):
                 arrays = ", ".join(f"{self._print(expr)}" for expr in arr)
                 return f"[{arrays}]"
 
-        printer = ListArrayPrinter(
-            {
-                "fully_qualified_modules": False,
-                "inline": True,
-                "allow_unknown_functions": True,
-                "user_functions": {k: k for k in user_functions},
-            }
+        def compile_func(func):
+            if isinstance(func, np.ufunc):
+                return self.compile_function(lambda *args: func(*args))
+            return self.compile_function(func)
+
+        func = builder.build_function(
+            ListArrayPrinter,
+            ["numpy"],
+            func_transform=compile_func,
         )
 
-        # determine the list of variables that the function depends on
-        variables = (expression.vars,) if single_arg else tuple(expression.vars)
-        constants = tuple(expression.consts)
-
-        # turn the expression into a callable function
-        self._logger.info("Parse sympy expression `%s`", expression._sympy_expr)
-        func = sympy.lambdify(
-            variables + constants,
-            expression._sympy_expr,
-            modules=[user_functions, "numpy"],
-            printer=printer,
-        )
-
-        # Apply the constants if there are any. Note that we use this pattern of a
-        # partial function instead of replacing the constants in the sympy expression
-        # directly since sympy does not work well with numpy arrays.
-        if constants:
-            const_values = tuple(expression.consts[c] for c in constants)
-
+        if builder.constants:
             func = register_jitable(func)
 
-            def result(*args):
-                return func(*args, *const_values)
-
-        else:
-            result = func
-        return self.compile_function(result)
+        return self.compile_function(func)
 
     def _make_expression_array(
         self, expression: TensorExpression, *, single_arg: bool = True
